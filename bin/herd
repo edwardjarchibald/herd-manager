@@ -65,6 +65,7 @@ CFG_DEFAULTS = {   # key: (default, env override or None, description)
     "chime_volume":        (0.15,  None, "afplay volume 0-1 for the blocked chime (relative; the system volume is never changed)"),
     "blocked_outline_rgb": ("255 135 0", None, "colour 'r g b' (0-255) of the outline around every session window herdr reports blocked (attention_highlight on; default orange #ff8700); non-zoomed ones hidden under the zoom scrim. (Replaces attention_outline_rgb, which is no longer read)"),
     "sort_sessions":       ("name", None, "manager row order: name = alphabetical by display name (case-insensitive, natural: dev-2 before dev-10; ties by herdr workspace id), re-sorted after renames and as sessions come and go; herdr = herdr's own workspace order (creation)"),
+    "cwd_refresh_s":       (3.0,   None, "manager: seconds between background rechecks of every session's working directory (one `herdr pane list`; herdr sends no event for a shell `cd`). A changed cwd refreshes that row's path and automatic name; the repo/branch detail is rechecked every 5th time (a `git checkout` in place). Recorded session windows are checked every 30 s to still run that session's attach. 0 = off (events only)"),
     "working_outline_rgb": ("0 175 175", None, "colour 'r g b' (0-255) of the outline around the selected/zoomed session's window while herdr reports it working/busy (attention_highlight on; default teal #00afaf)"),
 }
 
@@ -770,16 +771,67 @@ JXA_REFRONT = """ObjC.import('AppKit');
 function run(argv){ var a = $.NSRunningApplication.runningApplicationWithProcessIdentifier(parseInt(argv[0]));
   if (!a.isNil()) a.activateWithOptions($.NSApplicationActivateIgnoringOtherApps); return 'ok'; }"""
 
-def orphan_window(label):
-    """Id of a Terminal window whose custom title is exactly `label` and that no record claims."""
+# ---- 0.6.35: is a Terminal window really attached to its session? ----
+# A window only counts as a session's window if a process on its tty is that session's attach: the
+# `herd attach <workspace id|name>` wrapper or herdr's `herdr terminal attach <terminal id>` client.
+# A window that merely carries the session's name as its title (e.g. a leftover login shell from an
+# earlier herd run) is never adopted, and a record pointing at such a window is dropped (the window
+# itself is left alone, never closed).
+# bulk read (one Apple Event per property, ~0.15 s; per-window JXA calls took ~0.8 s for 10 windows)
+JXA_TABS = ("var T=Application('Terminal'); if (!T.running()) '[[],[],[]]'; else { var w=T.windows; "
+            "try { JSON.stringify([w.id(), w.selectedTab.customTitle(), w.selectedTab.tty()]) } catch(e) { 'ERR' } }")
+
+def terminal_tabs():
+    """[(window id, custom title, tty)] of every Terminal window's selected tab (one osascript); None on failure."""
+    for _ in range(2):                     # a window opening/closing between the three reads: lists differ, retry once
+        r = subprocess.run(["osascript", "-l", "JavaScript", "-e", JXA_TABS], capture_output=True, text=True)
+        try: ids, titles, ttys = json.loads(r.stdout) if r.returncode == 0 else (None, None, None)
+        except (ValueError, TypeError): return None
+        if ids is None: return None
+        if len(ids) == len(titles) == len(ttys):
+            return [(int(w), t or "", y or "") for w, t, y in zip(ids, titles, ttys)]
+    return None
+
+def tty_attached(tty, wsid="", tid="", label=""):
+    """True if a process on `tty` attaches this session (herd attach <wsid|label> / herdr terminal attach <tid>),
+    False if none does, None if that can't be told (no tty, ps failed)."""
+    if not tty or not tty.startswith("/dev/"): return None
+    r = subprocess.run(["ps", "-ww", "-t", tty[5:], "-o", "args="], capture_output=True, text=True)
+    if r.returncode != 0 and r.stderr.strip(): return None
+    pats = []
+    if tid: pats.append(r"(?:^|[\s/])herdr terminal attach " + re.escape(tid) + r"(?:\s|$)")
+    names = [re.escape(x) for x in (wsid, label) if x]
+    if names: pats.append(r"(?:^|[\s/])herd attach (?:" + "|".join(names) + r")\s*$")
+    return any(re.search(pt, line.strip()) for line in r.stdout.splitlines() for pt in pats)
+
+def window_attached(wid, wsid="", tid="", label="", tabs=None):
+    """tty_attached() for Terminal window `wid`; None if the window/tty can't be read."""
+    tabs = terminal_tabs() if tabs is None else tabs
+    if tabs is None: return None
+    tty = next((y for w, _, y in tabs if w == int(wid)), None)
+    return None if tty is None else tty_attached(tty, wsid, tid, label)
+
+def verified_record(name, w_=None, p_=None):
+    """recorded(name), unless its window is alive but verifiably NOT attached to the session: then the record
+    is dropped (logged) and None is returned. Records younger than 10 s are trusted (attach still starting)."""
+    r = recorded(name)
+    if not r or time.time() - float(r.get("created") or 0) < 10: return r
+    if w_ is None or p_ is None: w_, p_ = find(name)
+    if window_attached(r["wid"], w_["workspace_id"], p_["terminal_id"], w_["label"]) is False:
+        _herd_log(f"record {name}: window {r['wid']} is not attached to {w_['workspace_id']}/{p_['terminal_id']}; dropping the record (window left alone)")
+        wid_ = r["wid"]
+        _locked(lambda d: d.pop(name, None) if (d.get(name) or {}).get("wid") == wid_ else None)
+        return None
+    return r
+
+def orphan_window(label, wsid="", tid=""):
+    """Id of a Terminal window whose custom title is exactly `label`, that no record claims, AND that is
+    verifiably attached to this session (0.6.35). A same-titled window running anything else is skipped."""
     claimed = {r["wid"] for r in _locked(lambda d: dict(d)).values()}
-    r = subprocess.run(["osascript", "-l", "JavaScript", "-e",
-        "var T=Application('Terminal'); T.running() ? JSON.stringify(T.windows().map(function(w){try{return [w.id(), w.selectedTab().customTitle()]}catch(e){return [0,'']}})) : '[]'"],
-        capture_output=True, text=True)
-    try:
-        for wid, title in json.loads(r.stdout or "[]"):
-            if title == label and wid and wid not in claimed: return wid
-    except ValueError: pass
+    for wid, title, tty in terminal_tabs() or []:
+        if title == label and wid and wid not in claimed:
+            if tty_attached(tty, wsid, tid, label): return wid
+            _herd_log(f"orphan_window: {label}: window {wid} ({tty or 'no tty'}) has the title but is not attached to {wsid or '?'}/{tid or '?'}; not adopting it")
     return None
 
 def frontmost_pid():
@@ -791,14 +843,13 @@ def open_(name, quiet=False, keep_manager_focus=False, background=False):
     Terminal; raise only within Terminal's stack behind the manager, and if macOS activated Terminal
     anyway, hand the front back to the app that was frontmost before (NSRunningApplication; no
     Accessibility needed)."""
-    find(name)
-    r = recorded(name)
+    w_, p_ = find(name); name = w_["label"]
+    r = verified_record(name, w_, p_)
     if r:
         if background: raise_behind_manager(r["wid"])
         else: focus_window(r["wid"])
         return
-    w_, p_ = find(name); name = w_["label"]
-    orphan = orphan_window(name)
+    orphan = orphan_window(name, w_["workspace_id"], p_["terminal_id"])
     if orphan:   # a herd window for this session exists but its record was lost: adopt it
         _locked(lambda d: d.__setitem__(name, {"wid": orphan, "created": time.time(), "role": "session",
                                                 "ws": w_["workspace_id"], "tid": p_["terminal_id"]}))
@@ -849,8 +900,8 @@ def attach(name):
     cleanup()
 
 def kill(name, quiet=False):
-    w, _ = find(name)
-    r = recorded(name)
+    w, p0 = find(name)
+    r = verified_record(name, w, p0)                # 0.6.35: never close a same-named plain shell
     h("workspace", "close", w["workspace_id"])   # attach exits -> its own cleanup + retile
     if r:
         time.sleep(0.4); close_window(r["wid"])     # only that recorded herd window
@@ -905,9 +956,9 @@ def _pid_alive(pid):
 
 def detach(name):
     """X in the manager: close the session's herd window, keep the session. False if no window."""
-    r = recorded(name)
+    w0, p = find(name)
+    r = verified_record(name, w0, p)                # 0.6.35: a stale record (plain shell window) is dropped, not closed
     if not r: return False
-    _, p = find(name)
     detach_client(p["terminal_id"])   # wrapper (exec'd, so the tab's only process) exits cleanly
     wid = int(r["wid"])
     for _ in range(60):               # wait until the tab runs nothing -> close without the prompt
@@ -1233,6 +1284,54 @@ class HerdrEvents:
                 self.up = False; self.err = str(e)[:120]
                 _herd_log(f"herdr events: down ({self.err}); retry in {back:.0f}s")
                 time.sleep(back); back = min(back * 2, 30.0)
+
+class SessionPoll:
+    """0.6.35: low-rate background recheck. herdr sends no event when a shell `cd`s or a `git checkout`
+    switches branch, so rows kept a stale path until some other event. A daemon thread runs one
+    `herdr pane list` every cwd_refresh_s; a changed cwd marks the UI dirty (one full snapshot: path +
+    automatic name, redrawn only if the frame changed). The repo/branch detail (git) is recomputed every 5th
+    tick or on a cwd change. Every 30 s it also checks that each recorded session window still runs that
+    session's attach (verified_record logic); a stale record is dropped, the window is never touched."""
+    def __init__(self, hev):
+        import threading
+        self.hev = hev; self.period = cfg("cwd_refresh_s")
+        if self.period > 0: threading.Thread(target=self._run, daemon=True).start()
+    def _run(self):
+        raw0 = None; det0 = None; n = 0; t_rec = 0.0
+        while True:
+            time.sleep(max(1.0, self.period))
+            try:
+                out = subprocess.run(["herdr", "pane", "list"], capture_output=True, text=True, timeout=3).stdout
+                raw = {x["pane_id"]: (x.get("foreground_cwd") or x.get("cwd") or "") for x in json.loads(out)["result"]["panes"]}
+                why = ""
+                if raw0 is not None and raw != raw0:
+                    why = "cwd " + ", ".join(f"{k}={tilde(v)}" for k, v in raw.items() if raw0.get(k) != v)
+                if why or n % 5 == 0 or det0 is None:
+                    det = {k: detail_cwd(v) for k, v in raw.items()}
+                    if not why and det0 is not None and det != det0:
+                        why = "detail " + ", ".join(f"{k}={v}" for k, v in det.items() if det0.get(k) != v)
+                    det0 = det
+                raw0 = raw; n += 1
+                if why:
+                    _herd_log(f"session poll: {why[:200]}; refreshing")
+                    self.hev.dirty.set(); self.hev._mark(time.time())
+            except (Exception, SystemExit): pass
+            if time.time() - t_rec >= 30:
+                t_rec = time.time()
+                try: self.check_records()
+                except (Exception, SystemExit) as e: _herd_log(f"session poll: record check failed: {e}")
+    def check_records(self):
+        now = time.time()
+        recs = {k: r for k, r in _locked(lambda d: dict(d)).items()
+                if k != MGR and not k.startswith("#") and r.get("wid") and now - float(r.get("created") or 0) >= 20}
+        if not recs: return
+        tabs = terminal_tabs()
+        if tabs is None: return
+        for name, r in recs.items():
+            if window_attached(r["wid"], r.get("ws", ""), r.get("tid", ""), name, tabs) is False:
+                _herd_log(f"session poll: record {name}: window {r['wid']} is not attached to {r.get('ws')}/{r.get('tid')}; dropping the record (window left alone)")
+                wid_ = r["wid"]
+                _locked(lambda d: d.pop(name, None) if (d.get(name) or {}).get("wid") == wid_ else None)
 
 def start_dock():
     """Launch helper/herd-dock.swift (compiled on first use into ~/.cache/herd): dock outline overlay +
@@ -1810,10 +1909,11 @@ def manager():
             if body.endswith("~"): return CSI_MAP.get(body.split(";")[0])
             return CSI_MAP.get(body[-1:])                               # A/B/C/D/H/F (modifiers ignored)
         bc = {"focus": False, "echo": "", "n": 0}
-        _herd_log(f"manager start pid={os.getpid()} version=0.6.34 (rows sorted: sort_sessions={cfg('sort_sessions')}; R: inline rename field, prefill selected; dock: regular frontmost-app windows only, dock.log; focus guard + selection follows session; event-woken loop, select=zoom only, dblclick/N/O/Z focus, overlays on the herd Space only, blocked=orange busy=teal selected=white)")
+        _herd_log(f"manager start pid={os.getpid()} version=0.6.35 (cwd poll every {cfg('cwd_refresh_s')}s + attach-verified window adoption; rows sorted: sort_sessions={cfg('sort_sessions')}; R: inline rename field, prefill selected; dock: regular frontmost-app windows only, dock.log; focus guard + selection follows session; event-woken loop, select=zoom only, dblclick/N/O/Z focus, overlays on the herd Space only, blocked=orange busy=teal selected=white)")
         _herd_log(f"colours: blocked row={BLOCKED_256} outline={cfg('blocked_outline_rgb')!r}; busy row={WORKING_256} outline={cfg('working_outline_rgb')!r}; selection outline={cfg('outline_rgb')!r}")
         att_on = {}                                                    # session -> latched attention key
         hev = HerdrEvents(); last_rl = [time.time()]; att_seq = [0]
+        poll_ = SessionPoll(hev) if not os.environ.get("HERD_TEST_SANDBOX") else None   # noqa: F841 (0.6.35: cwd + window-record recheck)
         fw_hit = set()
         def on_file(p): fw_hit.add(p); _wake()
         fw = FileWatch([me, LAYOUT, WINFILE], on_file)

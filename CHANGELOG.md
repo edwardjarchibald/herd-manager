@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.6.35 - 2026-11-10
+
+### Fixed
+- `herd new`/`herd open`/manager N and O could take over a leftover, unattached Terminal window: `orphan_window()` adopted any unrecorded window whose custom title equalled the session name, without checking what ran in it. On 10 Nov `herd new` created dev-1 (w3B) and adopted a plain login shell from 4 Nov titled "dev-1" (window 179, ttys007), so a `cd` typed there never reached the session and the manager kept showing `~`. Adoption now requires that a process on the window's tty is that session's attach (`herd attach <workspace id|name>` or `herdr terminal attach <terminal id>`, `tty_attached()`); otherwise a fresh attached window is opened. Rejections are logged to focus.log (`orphan_window: <name>: window <id> (<tty>) has the title but is not attached ...`).
+- A window record pointing at such a window is dropped instead of trusted (`verified_record()`, used by open, detach and kill; records younger than 10 s are trusted while attach starts). detach/kill therefore never close a same-named plain shell. The window itself is never closed or retitled.
+- Rows kept a stale path after a shell `cd` (or a `git checkout` in place) until some other herdr event, because herdr sends no event for those and the manager has not polled since 0.6.13 (the README still said "rechecks every 2 s").
+
+### Added
+- `SessionPoll` (manager only, background thread): one `herdr pane list` every `cwd_refresh_s` (new config key, default 3 s, 0 = off). A changed cwd marks the UI dirty, which takes one full snapshot (path + automatic name); the repo/branch detail is recomputed every 5th tick or on a cwd change. Nothing runs on the UI thread and the frame is redrawn only if it changed. Every 30 s it also checks the recorded session windows (one bulk Terminal read, ~0.15 s, plus one `ps -t` per window) and drops stale records (logged as `session poll: record <name>: ...`).
+- `terminal_tabs()`: window id, custom title and tty of every Terminal window in one bulk Apple Event read (the old per-window JXA loop took ~0.8 s for 10 windows).
+
 ## 0.6.34 - 2026-11-02
 
 ### Added

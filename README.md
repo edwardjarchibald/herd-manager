@@ -163,7 +163,7 @@ manager. Set `HERD_NO_OUTLINE=1` to disable it.
 
 ## Session names
 
-Names follow each session's working directory automatically (the manager rechecks every 2 s):
+Names follow each session's working directory automatically. The manager updates on herdr's events, and because herdr sends none for a shell `cd` or an in-place `git checkout`, it also rechecks every session's cwd in the background every 3 s (config `cwd_refresh_s`, one `herdr pane list`; the repo/branch detail every 5th time, ~15 s). A row is redrawn only when something changed:
 
 - In a linked git worktree whose branch (or folder) carries an issue number: `<prefix>-<issue>`,
   e.g. `bh-6` for BlackHole issue 6. The prefix is a 2-4 letter abbreviation of the repo name
@@ -179,6 +179,13 @@ Names follow each session's working directory automatically (the manager recheck
 The detail line in the manager (and the CWD column of `herd ls`) shows `<repo>/<branch>` inside git
 (main repo folder name, also for worktrees; short hash when detached), else the cwd with `~`.
 Commands that take a name also accept a unique prefix; quote names with spaces.
+
+A Terminal window counts as a session's window only if it actually runs that session's attach
+(`herd attach <workspace id>` / `herdr terminal attach <terminal id>` on the window's tty). `herd open`
+(and the manager's O/N) adopts an unrecorded window titled with the session's name only after that check,
+so a leftover plain shell with the same title is never taken over: a fresh attached window opens instead.
+A record whose window turns out to be a plain shell (checked on open/detach/kill and every 30 s by the
+manager) is dropped; that window is left alone (never closed) and can be closed by hand.
 
 ## Tiling
 
