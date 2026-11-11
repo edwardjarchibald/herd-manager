@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.6.36 - 2026-11-11
+
+### Fixed
+- Dictation pasted into the manager ran as commands. Wispr Flow pastes its text (⌘V) into the key window, and after a single-click select (0.6.27) that is the manager, so every pasted character was a key command: on 11 Nov at 14:21 a 31-second dictation's six lowercase `k`s moved the selection up to codex. Uppercase letters in a dictation could also have hit `O` (detach), `K` (kill), `Q` (quit), `N`, `H`, `A`, `R`, `Z` or `F`.
+- The mouse wheel over the manager moved the selection even while the manager was not the key window (scrolling over it while working in a session window or another app).
+
+### Added
+- Bracketed paste in the manager: `ESC[?2004h` on start, `ESC[?2004l` on every exit path (Q, crash/exception, SIGHUP/SIGTERM, auto-reload exec). Text between `ESC[200~` and `ESC[201~` is one paste. Fallback for input without markers: 3 or more characters arriving within 10 ms of each other are a paste; exactly 2 (e.g. two keys rolled together) are ignored with a notice. A single UTF-8 character is not a burst.
+- List mode: a paste is typed into the selected session with `paste_session()` (as `herd paste`: no Enter; a multi-line paste stays one pending command line at a shell prompt, bracketed for other programs; a trailing newline is dropped, so a paste never submits). Status line `pasted N chars into <session>`; with no session it is dropped with a notice. Logged to focus.log as `paste: N chars (bracketed|burst) -> <session>`.
+- `R` field: a paste is inserted (newlines and control characters dropped; replaces the selected prefill like typing does). `A` prompt: now its own y + Enter prompt (was curses getstr); a paste is ignored there and can never confirm.
+- `K`, `O`, `Q`, `A` act only on a deliberate single press: never as part of a paste or burst, not within 0.3 s after a paste (that applies to every command letter and `?`), and not when the same key repeats within 0.5 s (key auto-repeat).
+- Config `wheel_select` (default `"front"`): the wheel moves the selection only while the manager is the key window (one read-only `_term_state()` osascript, cached 1 s; a click or key in the manager counts as front, an app activation clears the cache). `"always"` = previous behaviour, `"off"` = never. Documented in `_doc` and the README.
+- Live broadcast: bracketed-paste markers are stripped before forwarding, so sessions get the pasted text as before.
+- Test hook `HERD_TEST_FRONT=0|1` (sandbox: is the manager the key window, for `wheel_select`).
+
 ## 0.6.35 - 2026-11-10
 
 ### Fixed

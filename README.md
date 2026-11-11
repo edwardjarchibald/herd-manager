@@ -115,6 +115,7 @@ defaults; env vars, where listed, override the file. Changes apply on the next r
 | `blocked_outline_rgb` | `"255 135 0"` | | Outline colour of blocked sessions' windows (replaces `attention_outline_rgb`, no longer read) |
 | `working_outline_rgb` | `"0 175 175"` | | Outline colour of the selected/zoomed window while its session is busy |
 | `sort_sessions` | `"name"` | | Manager row order. `name`: alphabetical by display name, case-insensitive and natural (`dev-2` before `dev-10`), ties by herdr workspace id; re-sorted after an `R` rename and as sessions come and go, the selection stays on the same session. `herdr`: herdr's own workspace order (creation) |
+| `wheel_select` | `"front"` | | Mouse wheel over the manager list. `front`: moves the selection only while the manager is the key window (checked with one read-only osascript, cached 1 s); `always`: always (before 0.6.36); `off`: never |
 | `outline` | `true` | `HERD_NO_OUTLINE=1` disables | Outline around the selected session's window |
 | `outline_rgb` | `"255 255 255"` | `HERD_OUTLINE_RGB` | Selection outline colour (white) |
 | `outline_px` | `6` | `HERD_OUTLINE_PX` | Outline thickness |
@@ -129,14 +130,15 @@ Sessions are listed alphabetically (natural, case-insensitive; config `sort_sess
 
 | Key | Action |
 |---|---|
-| `↑`/`↓`, `j`/`k`, wheel | Move the selection |
+| `↑`/`↓`, `j`/`k`, wheel | Move the selection. The wheel moves it only while the manager is the key window (Terminal frontmost, manager its front window), so scrolling over it while you work elsewhere changes nothing (config `wheel_select`) |
+| paste / dictation | Text pasted into the manager (⌘V, Wispr Flow and other dictation apps, which paste) is typed into the **selected** session as one block, exactly as pasted but without a trailing Enter (same as `herd paste`); the status line shows `pasted N chars into <session>`. A paste is never read as command keys. In the `R` field it is inserted (newlines dropped); at the `A` prompt it is ignored. Detected by bracketed paste, with a fallback for any 3+ characters arriving within 10 ms of each other (2 such characters are ignored) |
 | click | Select a session |
 | `O` | Toggle: open the session's window (tiled, without activating Terminal; the manager keeps focus), or, if it has one, detach and close it (the session keeps running) |
 | `N` | New session and window (also without activating Terminal) |
 | `Z` | Zoom toggle: raise the selected window (without activating Terminal) and size it to ~80% of the grid area, centered. Retiles keep it zoomed; Z again, or Z on another session, unzooms |
 | `R` | Rename the selected session: its row turns into a text field prefilled with the current name, shown selected (reverse video): the first character typed replaces the whole name, Backspace/Delete clear it, ←/→/Home/End deselect it and keep it for editing. Enter saves (Enter with no edit = unchanged), Esc cancels; while the field is open every key is text (no commands). The name becomes the session's display name everywhere herd shows it (manager row, window title, `herd ls`, commands that take a name) and sticks like `herd rename`. An empty name returns the session to its automatic name. Editing: ←/→, Home/End (Ctrl-A/E), Backspace/Delete, Ctrl-U/Ctrl-K |
-| `K` | Kill the selected session (no prompt) |
-| `A` | Kill **all** sessions (asks y/N) |
+| `K` | Kill the selected session (no prompt; a single deliberate press only: never from a paste, ignored if repeated within 0.5 s, as are `O`, `Q` and `A`) |
+| `A` | Kill **all** sessions (asks: type `y` and Enter; a paste never confirms) |
 | `?` | Toggle the help overlay (Esc also closes it) |
 | `H` | Toggle hide: hide all herd session windows (not the manager, not other apps' windows) to see what's under them; H again shows them, retiled (zoom kept). O/N/Z unhide first |
 | `F` | Focus toggle for the whole herd group (manager + every herd-tracked Terminal window, never other Terminal windows). First press: raises them all above other apps, manager frontmost with keyboard focus. Second press: re-activates every app that was in front of the group, in their original order, so the original top app is on top again and their windows cover the group (log: `~/.cache/herd/focus.log`). Nothing is minimized or hidden; click the manager to get it back. The outline hides while the group is behind |

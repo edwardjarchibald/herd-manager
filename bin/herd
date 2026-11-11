@@ -30,6 +30,7 @@ Test hooks (environment variables, for headless testing of `herd manager`; unset
   HERD_TEST_KEYLOG=<file>   append the last key code after each frame
   HERD_TEST_STUB_OPEN=<f>   log O opens instead of opening windows
   HERD_NO_OUTLINE=1         don't start the window-outline helpers
+  HERD_TEST_FRONT=0|1       sandbox: whether the manager counts as the key window (wheel_select)
 """
 import json, os, re, shlex, subprocess, sys, time, fcntl
 
@@ -66,6 +67,7 @@ CFG_DEFAULTS = {   # key: (default, env override or None, description)
     "blocked_outline_rgb": ("255 135 0", None, "colour 'r g b' (0-255) of the outline around every session window herdr reports blocked (attention_highlight on; default orange #ff8700); non-zoomed ones hidden under the zoom scrim. (Replaces attention_outline_rgb, which is no longer read)"),
     "sort_sessions":       ("name", None, "manager row order: name = alphabetical by display name (case-insensitive, natural: dev-2 before dev-10; ties by herdr workspace id), re-sorted after renames and as sessions come and go; herdr = herdr's own workspace order (creation)"),
     "cwd_refresh_s":       (3.0,   None, "manager: seconds between background rechecks of every session's working directory (one `herdr pane list`; herdr sends no event for a shell `cd`). A changed cwd refreshes that row's path and automatic name; the repo/branch detail is rechecked every 5th time (a `git checkout` in place). Recorded session windows are checked every 30 s to still run that session's attach. 0 = off (events only)"),
+    "wheel_select":        ("front", None, "manager: what the mouse wheel over the session list does. front = move the selection only while the manager is the key window (Terminal frontmost and the manager its front window; one read-only osascript, cached 1 s), so scrolling over the manager while you work in another window or app changes nothing; always = move it regardless (before 0.6.36); off = the wheel never moves it"),
     "working_outline_rgb": ("0 175 175", None, "colour 'r g b' (0-255) of the outline around the selected/zoomed session's window while herdr reports it working/busy (attention_highlight on; default teal #00afaf)"),
 }
 
@@ -1801,6 +1803,11 @@ def set_sessions_visible(visible):
             tile(quiet=True); refocus_manager()
     return len(wids)
 
+def _bpaste_off():
+    """0.6.36: turn the terminal's bracketed-paste mode back off (every manager exit path)."""
+    try: os.write(1, b"\x1b[?2004l")
+    except OSError: pass
+
 def manager():
     import curses, signal
     if os.environ.get("HERD_TEST_SANDBOX"):   # headless tests: fake rows, every mutation only logged
@@ -1823,11 +1830,13 @@ def manager():
         except Exception: pass
         subprocess.Popen(["nohup", os.path.abspath(sys.argv[0]), "tile"], stdin=subprocess.DEVNULL,
                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
-    def on_sig(*_): cleanup(); os._exit(0)
+    def on_sig(*_):
+        _bpaste_off()                                                  # 0.6.36: never leave bracketed paste on
+        if in_window: cleanup()
+        os._exit(0)
     # Only drop the record if this process is the recorded manager window (headless runs don't touch it).
     in_window = os.environ.get("TERM_PROGRAM") == "Apple_Terminal"
-    if in_window:
-        for sg in (signal.SIGHUP, signal.SIGTERM): signal.signal(sg, on_sig)
+    for sg in (signal.SIGHUP, signal.SIGTERM): signal.signal(sg, on_sig)
 
     def ui(scr):
         global WAKE
@@ -1839,6 +1848,9 @@ def manager():
         # Wheel up = BUTTON4_PRESSED; on this
         # ncurses (6.0, ABI 5) wheel down arrives as REPORT_MOUSE_POSITION.
         curses.mousemask(curses.ALL_MOUSE_EVENTS | curses.REPORT_MOUSE_POSITION); curses.mouseinterval(0)
+        # 0.6.36: bracketed paste. A paste (Wispr Flow dictation pastes with Cmd-V) arrives as
+        # ESC[200~ text ESC[201~ and is handled as ONE block of text, never as command keys.
+        os.write(1, b"\x1b[?2004h")
         stub_open = os.environ.get("HERD_TEST_STUB_OPEN"); state_file = os.environ.get("HERD_TEST_STATE")
         try:
             curses.init_pair(1, curses.COLOR_CYAN, -1); curses.init_pair(2, curses.COLOR_GREEN, -1)
@@ -1862,9 +1874,9 @@ def manager():
             if subprocess.run([sys.executable, "-m", "py_compile", me], capture_output=True).returncode: return
             os.environ["HERD_MGR_SEL"] = rows[sel]["name"] if rows else ""
             os.environ["HERD_MGR_HELP"] = "1" if show_help[0] else "0"
-            curses.endwin()
+            curses.endwin(); _bpaste_off()
             os.execv(sys.executable, [sys.executable, me] + sys.argv[1:])
-        k_last = [None]; esc_until = [0.0]
+        k_last = [None]; esc_until = [0.0]; kr_ = {}
         outline = Outline() if not os.environ.get("HERD_TEST_SANDBOX") and not os.environ.get("HERD_NO_OUTLINE") and cfg("outline") else None
         if not os.environ.get("HERD_TEST_SANDBOX"):
             try: has_frames = "frames" in json.load(open(LAYOUT))
@@ -1883,11 +1895,40 @@ def manager():
         CSI_MAP = {"A": curses.KEY_UP, "B": curses.KEY_DOWN, "C": curses.KEY_RIGHT, "D": curses.KEY_LEFT,
                    "H": curses.KEY_HOME, "F": curses.KEY_END, "1~": curses.KEY_HOME, "7~": curses.KEY_HOME,
                    "4~": curses.KEY_END, "8~": curses.KEY_END, "3~": curses.KEY_DC}
+        PASTE = -100                                                   # 0.6.36: read_key() result for a paste; text in pst["text"]
+        pst = {"text": "", "burst": False, "until": 0.0}; pend = []     # pend: bytes of one multi-byte character, returned raw
+        def norm_paste(b): return b.decode("utf-8", errors="replace").replace("\r\n", "\n").replace("\r", "\n")
+        def read_paste():
+            """Rest of a bracketed paste (after ESC[200~) up to ESC[201~, or 1 s of silence."""
+            buf = bytearray(); scr.timeout(1000)
+            while len(buf) < (1 << 20):
+                c = scr.getch()
+                if c == -1: break
+                if 0 <= c < 256: buf.append(c)
+                if buf.endswith(b"\x1b[201~"): del buf[-6:]; break
+            return bytes(buf)
+        def read_burst(k):
+            """Fallback for a paste without markers: text input that keeps arriving within 10 ms of a printable key."""
+            buf = bytearray([k]); scr.timeout(10)
+            while len(buf) < (1 << 20):
+                c = scr.getch()
+                if c == -1: break
+                if 32 <= c < 127 or 128 <= c < 256 or c in (9, 10, 13): buf.append(c); continue
+                curses.ungetch(c); break                               # Esc / arrow / mouse: left for the next read
+            return bytes(buf)
         def read_key():
-            """getch + manual escape parsing. Returns a key code, 27 for a bare Esc, or None for
-            any other escape sequence / Esc+char (ignored, never a command). Handles CSI (ESC [ ..)
-            and SS3 (ESC O ..) arrows even when curses keypad doesn't decode them."""
+            """getch + manual escape parsing. Returns a key code, 27 for a bare Esc, None for any other
+            escape sequence / Esc+char (ignored, never a command), or PASTE (0.6.36) for a bracketed
+            paste or a burst of 2+ characters arriving within 10 ms of each other (pst["burst"] tells
+            which). Handles CSI (ESC [ ..) and SS3 (ESC O ..) arrows even when curses keypad doesn't decode them."""
+            if pend: return pend.pop(0)
             k = scr.getch()
+            if 32 <= k < 127 or 128 <= k < 256:
+                try: b_ = read_burst(k)
+                finally: scr.timeout(0)
+                t_ = norm_paste(b_)
+                if len(t_) <= 1: pend.extend(b_[1:]); return k         # one deliberate key (maybe one UTF-8 character)
+                pst.update(text=t_, burst=True, until=time.time() + 0.3); return PASTE
             if k != 27: return k
             seq = []; scr.timeout(30)
             try:
@@ -1906,10 +1947,14 @@ def manager():
                     if 0x40 <= c <= 0x7e: break                          # final byte
             finally: scr.timeout(0)
             body = "".join(chr(c) for c in seq[1:] if 0 <= c < 256)
+            if body == "200~":                                          # 0.6.36: bracketed paste start
+                try: t_ = norm_paste(read_paste())
+                finally: scr.timeout(0)
+                pst.update(text=t_, burst=False, until=time.time() + 0.3); return PASTE
             if body.endswith("~"): return CSI_MAP.get(body.split(";")[0])
             return CSI_MAP.get(body[-1:])                               # A/B/C/D/H/F (modifiers ignored)
         bc = {"focus": False, "echo": "", "n": 0}
-        _herd_log(f"manager start pid={os.getpid()} version=0.6.35 (cwd poll every {cfg('cwd_refresh_s')}s + attach-verified window adoption; rows sorted: sort_sessions={cfg('sort_sessions')}; R: inline rename field, prefill selected; dock: regular frontmost-app windows only, dock.log; focus guard + selection follows session; event-woken loop, select=zoom only, dblclick/N/O/Z focus, overlays on the herd Space only, blocked=orange busy=teal selected=white)")
+        _herd_log(f"manager start pid={os.getpid()} version=0.6.36 (paste = text for the selected session, never commands: bracketed paste + 10 ms burst fallback; K/O/Q/A single press only; wheel_select={cfg('wheel_select')}; cwd poll every {cfg('cwd_refresh_s')}s + attach-verified window adoption; rows sorted: sort_sessions={cfg('sort_sessions')}; R: inline rename field, prefill selected; dock: regular frontmost-app windows only, dock.log; focus guard + selection follows session; event-woken loop, select=zoom only, dblclick/N/O/Z focus, overlays on the herd Space only, blocked=orange busy=teal selected=white)")
         _herd_log(f"colours: blocked row={BLOCKED_256} outline={cfg('blocked_outline_rgb')!r}; busy row={WORKING_256} outline={cfg('working_outline_rgb')!r}; selection outline={cfg('outline_rgb')!r}")
         att_on = {}                                                    # session -> latched attention key
         hev = HerdrEvents(); last_rl = [time.time()]; att_seq = [0]
@@ -1943,12 +1988,39 @@ def manager():
             if 0 <= y < H and x < W:
                 try: scr.addnstr(y, x, t, max(0, W - x - 1), a)
                 except curses.error: pass
-        def prompt(q):
-            H, W = scr.getmaxyx(); curses.echo(); curses.curs_set(1); scr.timeout(-1)
-            put(H - 1, 0, " " * (W - 1)); put(H - 1, 0, q, C(3) | curses.A_BOLD)
-            try: v = scr.getstr(H - 1, min(len(q), W - 2), 40).decode().strip()
-            except Exception: v = ""
-            curses.noecho(); curses.curs_set(0); scr.timeout(0); drawn[0] = None; return v
+        fr = {"v": True, "t": 0.0}
+        def mgr_front():
+            """0.6.36: is the manager the key window (Terminal frontmost, manager its front window)? Cached 1 s."""
+            if os.environ.get("HERD_TEST_SANDBOX"): return os.environ.get("HERD_TEST_FRONT", "1") == "1"
+            if time.time() - fr["t"] < 1.0: return fr["v"]
+            m_ = _locked(lambda d: d.get(MGR)); tf_, fw_ = _term_state()
+            fr.update(v=tf_ == "true" and (not m_ or fw_ == str(m_.get("wid"))), t=time.time())
+            return fr["v"]
+        def confirm(q):
+            """y + Enter confirms (0.6.36: replaces the getstr prompt). A paste or key burst is ignored and
+            can never confirm; Esc, Ctrl-C or Enter without a lone y cancels."""
+            v, note = "", ""
+            try:
+                while True:
+                    H, W = scr.getmaxyx(); curses.curs_set(1)
+                    put(H - 1, 0, " " * (W - 1)); put(H - 1, 0, q + v, C(3) | curses.A_BOLD)
+                    if note: put(H - 1, len(q) + len(v) + 2, note, curses.A_DIM)
+                    try: scr.move(H - 1, min(len(q) + len(v), W - 2))
+                    except curses.error: pass
+                    scr.refresh(); scr.timeout(-1)
+                    k_ = read_key(); scr.timeout(0)
+                    if os.environ.get("HERD_TEST_KEYLOG"): open(os.environ["HERD_TEST_KEYLOG"], "a").write(f"confirm {k_}\n")
+                    if k_ == PASTE: note = f"(paste of {len(pst['text'])} chars ignored)"; continue
+                    if k_ is None or k_ in (-1, curses.KEY_RESIZE): continue
+                    if k_ == curses.KEY_MOUSE:
+                        try: curses.getmouse()
+                        except curses.error: pass
+                        continue
+                    if k_ in (27, 3): return False
+                    if k_ in (10, 13, curses.KEY_ENTER): return v.strip().lower() == "y"
+                    if k_ in (127, 8, curses.KEY_BACKSPACE): v = v[:-1]; note = ""; continue
+                    if 32 <= k_ < 127 and len(v) < 10: v += chr(k_); note = ""
+            finally: curses.curs_set(0); scr.timeout(0); drawn[0] = None
         ed = {"on": False, "wsid": None, "orig": "", "buf": "", "pos": 0, "raw": b"", "cur": None, "all": False}   # R: inline rename field; all = prefill selected
         def edit_key(k):
             """One key into the rename field. Returns 'save', 'cancel' or None. Nothing here is ever a command."""
@@ -2040,6 +2112,7 @@ def manager():
             sel = max(0, min(sel, len(rows) - 1))
             act_ = scrim.take_act() if scrim else None
             act_ev = bool(scrim and scrim.p)                             # helper forwards NSWorkspace activations
+            if act_ is not None: fr["t"] = 0.0                          # 0.6.36: front app changed: recheck before the next wheel
             if act_ev:                                                  # event-driven (0.6.21): only on app activation
                 if act_ is not None:
                     term_ = gf.setdefault("term", _terminal_pid())
@@ -2241,6 +2314,7 @@ def manager():
                     data += more
                 fwd, exit_live = [], False
                 for t in split_keys(data.decode("utf-8", errors="surrogateescape")):
+                    if t in ("\x1b[200~", "\x1b[201~"): continue            # 0.6.36: bracketed-paste markers stay local
                     if t.startswith("\x1b[M") and len(t) == 6:              # X10 mouse
                         b_, mx_, my_ = ord(t[3]) - 32, ord(t[4]) - 33, ord(t[5]) - 33
                         if b_ & 3 == 0 and not (b_ & 64) and my_ != py: exit_live = True
@@ -2273,9 +2347,16 @@ def manager():
             if k != -1 and gf["behind"]:                               # a key reached the manager: Terminal is front
                 gf["behind"] = False; sel_seen[0] = None
             if k != -1: k_last[0] = k
+            if k != curses.KEY_MOUSE: fr.update(v=True, t=time.time())   # 0.6.36: a key reached us, so we are the key window
             if k == -1: continue
             if k == curses.KEY_RESIZE: continue
             if ed["on"]:                                               # R field active: keys edit the name, never commands
+                if k == PASTE:                                         # 0.6.36: a paste is text for the field (newlines/controls dropped)
+                    t_ = "".join(c_ for c_ in pst["text"] if c_ >= " " and c_ != "\x7f")
+                    if ed["all"] and t_: ed.update(buf="", pos=0, all=False)
+                    b_, p_ = ed["buf"], ed["pos"]; t_ = t_[:max(0, 120 - len(b_))]
+                    ed["buf"], ed["pos"] = b_[:p_] + t_ + b_[p_:], p_ + len(t_)
+                    continue
                 if k == curses.KEY_MOUSE:
                     try: curses.getmouse()
                     except curses.error: pass
@@ -2301,13 +2382,31 @@ def manager():
                     except SystemExit as e: msg = f"! {e}"
                     except Exception as e: msg = f"! {e}"
                 continue
+            if k == PASTE:                                             # 0.6.36: pasted/dictated text is never a command
+                txt_ = pst["text"]
+                if pst["burst"] and len(txt_) == 2:
+                    msg = f"ignored 2-key burst {txt_!r}"; _herd_log(f"paste: 2-key burst {txt_!r} ignored"); continue
+                if not rows or not txt_:
+                    msg = f"paste dropped ({len(txt_)} chars): no session selected" if txt_ else ""; continue
+                cur_ = rows[sel]["name"]
+                try:
+                    n_ = paste_session(cur_, txt_)
+                    msg = f"pasted {n_ if isinstance(n_, int) else len(txt_)} chars into {cur_}"
+                    _herd_log(f"paste: {len(txt_)} chars ({'burst' if pst['burst'] else 'bracketed'}) -> {cur_}")
+                except SystemExit as e: msg = f"! {e}"
+                except Exception as e: msg = f"! {e}"
+                continue
             do_open = False
             if k == curses.KEY_MOUSE:
                 try: _, mx, my, _, bs = curses.getmouse()
                 except curses.error: continue
-                if bs & curses.BUTTON4_PRESSED: sel -= 1; continue
-                if bs & (curses.REPORT_MOUSE_POSITION | getattr(curses, "BUTTON5_PRESSED", 0)): sel += 1; continue
+                up_ = bs & curses.BUTTON4_PRESSED
+                if up_ or bs & (curses.REPORT_MOUSE_POSITION | getattr(curses, "BUTTON5_PRESSED", 0)):   # wheel
+                    mode_ = cfg("wheel_select")
+                    if mode_ == "off" or (mode_ != "always" and not mgr_front()): continue   # 0.6.36: unfocused manager: wheel does nothing
+                    sel += -1 if up_ else 1; continue
                 if bs & (curses.BUTTON1_CLICKED | curses.BUTTON1_PRESSED | curses.BUTTON1_DOUBLE_CLICKED):
+                    fr.update(v=True, t=time.time())                   # a click makes the manager the key window
                     if my == py:                             # click the > area: go LIVE
                         try: bc["n"] = len(attached_names())
                         except Exception: bc["n"] = 0
@@ -2329,6 +2428,10 @@ def manager():
                 else: continue
             ch = chr(k) if 0 <= k < 256 else ""
             if ch and time.time() < esc_until[0] and ch.isalpha(): continue   # stray keys right after Esc
+            if ch and time.time() < pst["until"] and (ch.isalpha() or ch == "?"): continue   # 0.6.36: stray keys right after a paste
+            if ch and ch in "KOQA":                                    # 0.6.36: deliberate single press only, no key auto-repeat
+                rep_ = kr_.get(ch, 0.0); kr_[ch] = time.time()
+                if time.time() - rep_ < 0.5: msg = f"{ch} ignored (repeated within 0.5 s)"; continue
             cur = rows[sel]["name"] if rows else None
             try:
               with user_forced():                                          # 0.6.31: manager key commands may reorder Terminal's stack
@@ -2355,8 +2458,7 @@ def manager():
                         nz.update(name=cur, t=time.time(), seen=0.0, why="open")   # 0.6.24: zoom + focus once its window settles (like N)
                     sel_seen[0] = None; last = 0                       # outline follows right away
                 elif ch == "A":
-                    v = prompt(f"kill ALL {len(rows)} sessions? [y/N] ")
-                    if v.lower() == "y":
+                    if confirm(f"kill ALL {len(rows)} sessions? [y/N] "):
                         ks = killall(None, quiet=True); refocus_manager(); msg = f"killed {len(ks)}: " + " ".join(ks); last = 0
                     else: msg = "kill all cancelled"
                 elif ch == "K" and cur: kill(cur, quiet=True); refocus_manager(); msg = f"killed {cur}"; last = 0
@@ -2382,6 +2484,7 @@ def manager():
     # (the outline helper exits by itself when the manager's pipe closes)   # Esc leaves the broadcast prompt without a 1s lag
     try: curses.wrapper(ui)
     finally:
+        _bpaste_off()
         if in_window: cleanup()
 
 def main(a):
