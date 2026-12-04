@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.6.37 - 2026-12-04
+
+### Added
+- Offer to remove a linked git worktree after its session is killed (`K` in the manager, `herd kill <name>`). The session's live cwd is read just before the kill; after the kill, if that cwd is in a registered linked worktree (never a main checkout) that still exists, herd checks for pending work and asks. Clean: `killed <name>. Remove worktree <path> (branch X)? [Y/n]`, Enter or `y` removes it (`git worktree remove` + `git worktree prune`), `n`/Esc keeps it. Pending work (uncommitted/untracked files, commits not pushed to the upstream or not in `origin/main`, a detached HEAD no branch or tag holds) is listed and the prompt defaults to keep `[y/N]`; uncommitted files need a second explicit `y` before `git worktree remove --force`. The branch is never deleted. No offer when another live session is still in that worktree or the worktree is locked (a note says why). `herd kill` without a terminal never removes, it prints a hint. `herd killall` unchanged. Answers are single keys; a paste never answers.
+- Config `offer_worktree_removal_on_kill` (default `true`).
+
 ## 0.6.36 - 2026-11-11
 
 ### Fixed

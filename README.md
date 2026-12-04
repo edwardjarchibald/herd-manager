@@ -49,7 +49,7 @@ The installer symlinks `bin/herd` into `~/.local/bin` (it warns if that isn't on
 | `herd attach <name>` | What each window runs: attach, then clean up and retile on exit |
 | `herd detach <name>` | Close the session's window but keep the session running |
 | `herd zoom <name>` | Toggle zoom on the session's window |
-| `herd kill <name>` | Kill a session and close its window |
+| `herd kill <name>` | Kill a session and close its window. If it was in a linked git worktree, asks whether to remove that worktree (on a terminal; otherwise prints a hint) |
 | `herd killall [GLOB…]` | Kill **all** herdr sessions, or only names matching any glob (`'dev*'`). No confirmation |
 | `herd tile` | Retile herd windows now |
 | `herd manager [--window]` | Run the manager TUI (`--window`: open/focus its window) |
@@ -117,6 +117,7 @@ defaults; env vars, where listed, override the file. Changes apply on the next r
 | `sort_sessions` | `"name"` | | Manager row order. `name`: alphabetical by display name, case-insensitive and natural (`dev-2` before `dev-10`), ties by herdr workspace id; re-sorted after an `R` rename and as sessions come and go, the selection stays on the same session. `herdr`: herdr's own workspace order (creation) |
 | `wheel_select` | `"front"` | | Mouse wheel over the manager list. `front`: moves the selection only while the manager is the key window (checked with one read-only osascript, cached 1 s); `always`: always (before 0.6.36); `off`: never |
 | `outline` | `true` | `HERD_NO_OUTLINE=1` disables | Outline around the selected session's window |
+| `offer_worktree_removal_on_kill` | `true` | | After `K` / `herd kill`, offer to remove the killed session's linked git worktree (see *Worktree removal after a kill*) |
 | `outline_rgb` | `"255 255 255"` | `HERD_OUTLINE_RGB` | Selection outline colour (white) |
 | `outline_px` | `6` | `HERD_OUTLINE_PX` | Outline thickness |
 | `outline_radius` | `16` (10 before macOS 26) | `HERD_OUTLINE_RADIUS` | Outline corner radius |
@@ -137,7 +138,7 @@ Sessions are listed alphabetically (natural, case-insensitive; config `sort_sess
 | `N` | New session and window (also without activating Terminal) |
 | `Z` | Zoom toggle: raise the selected window (without activating Terminal) and size it to ~80% of the grid area, centered. Retiles keep it zoomed; Z again, or Z on another session, unzooms |
 | `R` | Rename the selected session: its row turns into a text field prefilled with the current name, shown selected (reverse video): the first character typed replaces the whole name, Backspace/Delete clear it, ←/→/Home/End deselect it and keep it for editing. Enter saves (Enter with no edit = unchanged), Esc cancels; while the field is open every key is text (no commands). The name becomes the session's display name everywhere herd shows it (manager row, window title, `herd ls`, commands that take a name) and sticks like `herd rename`. An empty name returns the session to its automatic name. Editing: ←/→, Home/End (Ctrl-A/E), Backspace/Delete, Ctrl-U/Ctrl-K |
-| `K` | Kill the selected session (no prompt; a single deliberate press only: never from a paste, ignored if repeated within 0.5 s, as are `O`, `Q` and `A`) |
+| `K` | Kill the selected session (no prompt; a single deliberate press only: never from a paste, ignored if repeated within 0.5 s, as are `O`, `Q` and `A`). If the session was in a linked git worktree, the bottom line then offers to remove that worktree (see *Worktree removal after a kill*) |
 | `A` | Kill **all** sessions (asks: type `y` and Enter; a paste never confirms) |
 | `?` | Toggle the help overlay (Esc also closes it) |
 | `H` | Toggle hide: hide all herd session windows (not the manager, not other apps' windows) to see what's under them; H again shows them, retiled (zoom kept). O/N/Z unhide first |
@@ -162,6 +163,37 @@ session also raises its window within Terminal (behind the manager) without stea
 no Accessibility permission. It follows the window's bounds about once a second, hides
 when that window isn't on screen (another Space, minimized, under a fullscreen app), and exits with the
 manager. Set `HERD_NO_OUTLINE=1` to disable it.
+
+## Worktree removal after a kill
+
+When `K` in the manager or `herd kill <name>` closes a session, herd looks at that session's live working
+directory (herdr `foreground_cwd`, else `cwd`, read just before the kill). If it is inside a **linked** git
+worktree (`--git-dir` differs from `--git-common-dir`, so never a main checkout) that still exists and is
+registered, herd checks it for pending work and asks whether to remove the worktree directory. Sessions
+outside a linked worktree, and worktrees already removed, behave exactly as before. Config
+`offer_worktree_removal_on_kill` (default `true`) turns this off.
+
+- The session is killed **first**, then the check runs, so the agent in it has stopped writing before the
+  worktree is inspected and removed.
+- No offer (a status note instead) when another live session is still in the same worktree, or when the
+  worktree is locked.
+- **Clean**: no uncommitted or untracked changes (`git status --porcelain`; ignored files don't count), no
+  unpushed commits, not a detached HEAD without a branch or tag. The prompt is
+  `killed <name>. Remove worktree <path> (branch X)? [Y/n]`: **Enter** or `y` removes it, `n` or Esc keeps it.
+- **Unpushed commits**: with an upstream, commits ahead of it; without one, commits not in `origin/main`
+  (or `origin/master` / `origin/HEAD`). With no remote at all, commits on a local branch are not pending,
+  because the branch is kept.
+- **Pending work**: the prompt lists it and defaults to keeping the worktree:
+  `… has pending work: 2 changed files, 1 untracked file; 1 commit not pushed to origin/x. Remove it anyway? [y/N]`.
+  If there are uncommitted/untracked files (or a detached HEAD no branch or tag holds), answering `y` asks a
+  second time, again defaulting to keep, and only a second `y` runs `git worktree remove --force`.
+  Unpushed commits alone need no `--force`, so one `y` removes the worktree directory.
+- Removal is `git worktree remove [--force] <path>` followed by `git worktree prune`. The **branch is never
+  deleted**.
+- Keys: one-key answers (`y` / `n` / Enter); a paste or key burst is ignored and can never answer.
+- `herd kill` without a terminal (scripts, agents) never removes a worktree; it prints
+  `worktree <path> (branch X) kept (clean); remove it with: git worktree remove <path>`.
+- `herd killall` is unchanged and never offers removal.
 
 ## Session names
 

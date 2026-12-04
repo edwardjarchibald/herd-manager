@@ -5,7 +5,7 @@ Name = herdr workspace label (stored in herdr itself; no side file).
                     (ee-<issue> / dev-N); a non-path argument is a manual NAME. Prints name + ids
   herd ls           list name, terminal id, pane id, cwd, foreground command
   herd open <name>  open a Terminal.app window titled <name> running `herdr terminal attach <id>`
-  herd kill <name>  close the herdr workspace
+  herd kill <name>  close the herdr workspace (then, if it was in a linked git worktree: offer to remove the worktree, see config offer_worktree_removal_on_kill)
   herd id <name>    print pane id (for herdr pane read/run)
   herd rename <name> <new>  manual display name (sticks; auto naming skips it)
   herd rename --auto <name> back to the automatic name
@@ -31,6 +31,7 @@ Test hooks (environment variables, for headless testing of `herd manager`; unset
   HERD_TEST_STUB_OPEN=<f>   log O opens instead of opening windows
   HERD_NO_OUTLINE=1         don't start the window-outline helpers
   HERD_TEST_FRONT=0|1       sandbox: whether the manager counts as the key window (wheel_select)
+  HERD_TEST_KILL_CWD=<dir>  sandbox: K treats <dir> as the killed fake session's live cwd (worktree-removal offer)
 """
 import json, os, re, shlex, subprocess, sys, time, fcntl
 
@@ -69,6 +70,7 @@ CFG_DEFAULTS = {   # key: (default, env override or None, description)
     "cwd_refresh_s":       (3.0,   None, "manager: seconds between background rechecks of every session's working directory (one `herdr pane list`; herdr sends no event for a shell `cd`). A changed cwd refreshes that row's path and automatic name; the repo/branch detail is rechecked every 5th time (a `git checkout` in place). Recorded session windows are checked every 30 s to still run that session's attach. 0 = off (events only)"),
     "wheel_select":        ("front", None, "manager: what the mouse wheel over the session list does. front = move the selection only while the manager is the key window (Terminal frontmost and the manager its front window; one read-only osascript, cached 1 s), so scrolling over the manager while you work in another window or app changes nothing; always = move it regardless (before 0.6.36); off = the wheel never moves it"),
     "working_outline_rgb": ("0 175 175", None, "colour 'r g b' (0-255) of the outline around the selected/zoomed session's window while herdr reports it working/busy (attention_highlight on; default teal #00afaf)"),
+    "offer_worktree_removal_on_kill": (True, None, "after K in the manager or `herd kill` closed a session whose working directory is in a linked git worktree (not a main checkout) that still exists: check it for pending work (uncommitted/untracked files, commits not pushed, a detached HEAD no branch or tag holds, locked) and ask whether to remove the worktree directory. Clean: `Remove worktree <path> (branch X)? [Y/n]`, Enter = yes. Pending work: the prompt lists it and defaults to keeping it [y/N]; y asks a second time before `git worktree remove --force`. The branch is always kept; another live session in the same worktree means no offer. `herd kill` without a terminal never removes, it prints a hint"),
 }
 
 CFG_ALIASES = {"attention_highlight": "attention_flash"}   # new key -> old name still accepted
@@ -900,6 +902,217 @@ def attach(name):
     signal.signal(signal.SIGINT, signal.SIG_IGN)  # Ctrl+C goes to the attached terminal, not us
     child.wait()
     cleanup()
+
+# ---- 0.6.37: offer to remove a linked git worktree after its session is killed ----
+def _git_out(cwd, *args, timeout=10):
+    """(returncode, stdout) of git -C cwd ...; (1, '') if git can't run."""
+    try:
+        r = subprocess.run(["git", "-C", cwd, *args], capture_output=True, text=True, timeout=timeout)
+        return r.returncode, r.stdout
+    except (OSError, subprocess.SubprocessError):
+        return 1, ""
+
+def session_live_cwd(name):
+    """(workspace id, live cwd) of a session before it is killed: herdr pane foreground_cwd, else cwd
+    (what the manager's CWD column shows). (None, '') if it can't be read."""
+    try:
+        w, p = find(name)
+        ps = [x for x in panes() if x["workspace_id"] == w["workspace_id"]]
+        p = next((x for x in ps if x.get("focused")), p)
+        return w["workspace_id"], (p.get("foreground_cwd") or p.get("cwd") or "")
+    except (SystemExit, Exception):
+        return None, ""
+
+def _plural(n, word): return f"{n} {word}" + ("" if n == 1 else "s")
+
+def worktree_check(cwd, killed_wsid=None):
+    """Inspect the git worktree holding cwd (a killed session's live cwd). Returns None when there is
+    nothing to offer: not in git, a main checkout (not a linked worktree), or the directory is gone.
+    Else {'root','common','branch','label','locked','dirty','unpushed','detached_unreferenced','others','pending'}:
+    pending = short descriptions of pending work (empty = clean); others = other live sessions in it."""
+    if not cwd or not os.path.isdir(cwd): return None
+    rc, out = _git_out(cwd, "rev-parse", "--path-format=absolute", "--git-dir", "--git-common-dir", "--show-toplevel")
+    if rc: return None
+    gdir, common, top = (out.split("\n") + ["", "", ""])[:3]
+    gdir, common, top = (os.path.realpath(x.rstrip("/")) for x in (gdir, common, top))
+    if not top or gdir == common: return None                       # main checkout
+    rc, lst = _git_out(top, "worktree", "list", "--porcelain")
+    if rc: return None
+    entries, cur = [], None
+    for line in lst.splitlines():
+        if line.startswith("worktree "):
+            cur = {"path": os.path.realpath(line[9:]), "locked": False, "prunable": False}; entries.append(cur)
+        elif cur is not None and (line == "locked" or line.startswith("locked ")): cur["locked"] = True
+        elif cur is not None and (line == "prunable" or line.startswith("prunable ")): cur["prunable"] = True
+    mine = next((e for e in entries[1:] if e["path"] == top), None)   # entries[0] = main worktree
+    if mine is None or mine["prunable"]: return None                 # not a registered linked worktree / already gone
+    info = {"root": top, "common": common, "locked": mine["locked"], "dirty": False, "unpushed": 0,
+            "detached_unreferenced": False, "others": [], "pending": []}
+    # branch
+    rc, b = _git_out(top, "symbolic-ref", "--quiet", "--short", "HEAD")
+    branch = b.strip() if rc == 0 else ""
+    info["branch"] = branch
+    if branch: info["label"] = f"branch {branch}"
+    else:
+        _, hsh = _git_out(top, "rev-parse", "--short", "HEAD")
+        info["label"] = f"detached HEAD {hsh.strip()}"
+        rc, refs = _git_out(top, "for-each-ref", "--contains", "HEAD", "--format=%(refname)", "refs/heads", "refs/tags")
+        if rc == 0 and not refs.strip():
+            info["detached_unreferenced"] = True
+            info["pending"].append("detached HEAD not on any branch or tag (its commits could be lost)")
+    # uncommitted / untracked (ignored files are not listed by --porcelain)
+    rc, st = _git_out(top, "status", "--porcelain")
+    lines = [l for l in st.splitlines() if l.strip()] if rc == 0 else []
+    if lines:
+        info["dirty"] = True
+        unt = sum(1 for l in lines if l.startswith("??"))
+        parts = ([_plural(len(lines) - unt, "changed file")] if len(lines) - unt else []) + ([_plural(unt, "untracked file")] if unt else [])
+        info["pending"].append(", ".join(parts))
+    # unpushed commits
+    rc, up = _git_out(top, "rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}")
+    upstream = up.strip() if rc == 0 else ""
+    if upstream:
+        rc, n = _git_out(top, "rev-list", "--count", f"{upstream}..HEAD")
+        n = int(n.strip() or 0) if rc == 0 else 0
+        if n: info["pending"].append(f"{_plural(n, 'commit')} not pushed to {upstream}")
+    else:
+        base = next((c for c in ("origin/main", "origin/master") if _git_out(top, "rev-parse", "--verify", "--quiet", c + "^{commit}")[0] == 0), None)
+        if base is None:
+            rc, oh = _git_out(top, "symbolic-ref", "--quiet", "--short", "refs/remotes/origin/HEAD")
+            if rc == 0 and oh.strip(): base = oh.strip()
+        if base:
+            rc, n = _git_out(top, "rev-list", "--count", f"{base}..HEAD")
+            n = int(n.strip() or 0) if rc == 0 else 0
+            if n: info["pending"].append(f"{_plural(n, 'commit')} not in {base}")
+        elif branch:
+            # no remote at all: commits on this local branch survive the worktree removal (the branch is kept)
+            n = 0
+        else:
+            rc, n = _git_out(top, "rev-list", "--count", "HEAD", "--not", "--branches", "--tags", "--remotes")
+            n = int(n.strip() or 0) if rc == 0 else 0
+            if n and not info["detached_unreferenced"]: info["pending"].append(f"{_plural(n, 'commit')} not on any branch, tag or remote")
+    info["unpushed"] = n
+    # other live sessions inside this worktree
+    try:
+        labels = {w["workspace_id"]: w["label"] for w in workspaces()}
+        for p in panes():
+            wid = p["workspace_id"]
+            if wid == killed_wsid or wid not in labels: continue
+            c = p.get("foreground_cwd") or p.get("cwd") or ""
+            if not c: continue
+            try: rcwd = os.path.realpath(c)
+            except OSError: continue
+            if (rcwd == top or rcwd.startswith(top + os.sep)) and labels[wid] not in info["others"]:
+                info["others"].append(labels[wid])
+    except (SystemExit, Exception): pass
+    return info
+
+def remove_killed_worktree(info, force=False):
+    """`git worktree remove [--force] <root>` run from outside the worktree, then `git worktree prune`.
+    Never deletes the branch. Returns (ok, message)."""
+    common, root = info["common"], info["root"]
+    base = os.path.dirname(common) if os.path.basename(common) == ".git" else os.path.expanduser("~")
+    if not os.path.isdir(base): base = os.path.expanduser("~")
+    args = ["git", "--git-dir", common, "worktree", "remove"] + (["--force"] if force else []) + [root]
+    try:
+        r = subprocess.run(args, cwd=base, capture_output=True, text=True, timeout=30)
+    except (OSError, subprocess.SubprocessError) as e:
+        return False, str(e)
+    if r.returncode:
+        return False, (r.stderr or r.stdout).strip()
+    subprocess.run(["git", "--git-dir", common, "worktree", "prune"], cwd=base, capture_output=True, text=True)
+    return True, ""
+
+def short_worktree_path(root, limit=44):
+    """'~/…/<parent>/<worktree>' when the full ~ path is longer than limit (the manager's bottom line is narrow)."""
+    t = tilde(root)
+    if len(t) <= limit: return t
+    parts = t.rstrip("/").split("/")
+    tail = "/".join(parts[-2:])
+    return ("~/…/" if t.startswith("~") else "…/") + tail
+
+def worktree_offer(name, wsid, cwd):
+    """After `name` was killed: what to ask about its worktree. None = nothing to ask (disabled, not a
+    linked worktree, gone). Else {'info', 'note'} with note set when there is nothing to ask but something
+    to say (another session still uses it)."""
+    if not cfg("offer_worktree_removal_on_kill"): return None
+    info = worktree_check(cwd, wsid)
+    if info is None: return None
+    if info["others"]:
+        return {"info": info, "note": f"worktree {short_worktree_path(info['root'])} kept: still used by " + ", ".join(info["others"])}
+    if info["locked"]:
+        return {"info": info, "note": f"worktree {short_worktree_path(info['root'])} kept: it is locked (git worktree unlock first)"}
+    return {"info": info, "note": None}
+
+def worktree_prompts(info):
+    """(question, default_yes, second_question or None). Clean: Enter = remove. Pending: Enter = keep;
+    y leads to a second explicit question (also default keep) before a forced removal."""
+    where = f"worktree {short_worktree_path(info['root'])} ({info['label']})"
+    if not info["pending"]:
+        return f"Remove {where}? [Y/n] ", True, None
+    q = f"{where[0].upper() + where[1:]} has pending work: {'; '.join(info['pending'])}. Remove it anyway? [y/N] "
+    kept = "The branch is kept" if info["branch"] else "No branch holds this detached HEAD"
+    q2 = (f"Really remove {where} with " + ("uncommitted/untracked files" if info["dirty"] else "pending work")
+          + f"? {kept}. [y/N] ") if (info["dirty"] or info["detached_unreferenced"]) else None
+    return q, False, q2
+
+def worktree_decide(info, answers):
+    """Pure: answers = list of booleans from the prompt(s). Returns 'remove', 'force' or 'keep'."""
+    q, default_yes, q2 = worktree_prompts(info)
+    if not answers or not answers[0]: return "keep"
+    if q2 is None: return "remove"
+    return "force" if len(answers) > 1 and answers[1] else "keep"
+
+def worktree_remove_after_decision(info, decision):
+    """Carry out 'remove'/'force'/'keep'. Returns a status message."""
+    where = f"worktree {short_worktree_path(info['root'])}"
+    if decision == "keep": return f"{where} kept"
+    ok, err = remove_killed_worktree(info, force=(decision == "force"))
+    if ok:
+        _herd_log(f"worktree removed after kill: {info['root']} ({info['label']}{', forced' if decision == 'force' else ''}); branch kept")
+        return f"removed {where} ({info['label']} kept)"
+    _herd_log(f"worktree removal failed: {info['root']}: {err}")
+    return f"! could not remove {where}: {err.splitlines()[-1] if err else 'git failed'}"
+
+def read_yn_tty(question, default_yes):
+    """One-key yes/no on the terminal: Enter = default_yes, y = yes, n / Esc / Ctrl-C / Ctrl-D = no.
+    Other keys are ignored. Falls back to no if the terminal can't be switched to cbreak."""
+    import termios, tty
+    sys.stdout.write(question); sys.stdout.flush()
+    fd = sys.stdin.fileno()
+    try: old = termios.tcgetattr(fd)
+    except termios.error: return False
+    try:
+        tty.setcbreak(fd, termios.TCSANOW)                      # keep keys typed ahead (TCSAFLUSH would drop them)
+        while True:
+            ch = os.read(fd, 1)
+            if ch in (b"\r", b"\n"): ans = default_yes; break
+            if ch in (b"y", b"Y"): ans = True; break
+            if ch in (b"n", b"N", b"\x1b", b"\x03", b"\x04", b""): ans = False; break
+    except KeyboardInterrupt:
+        ans = False
+    finally:
+        termios.tcsetattr(fd, termios.TCSADRAIN, old)
+    sys.stdout.write(("y" if ans else "n") + "\r\n"); sys.stdout.flush()
+    return ans
+
+def worktree_offer_cli(name, wsid, cwd):
+    """`herd kill`: ask on the terminal; without a terminal never remove, print a hint."""
+    off = worktree_offer(name, wsid, cwd)
+    if off is None: return
+    info = off["info"]
+    if off["note"]: print(off["note"]); return
+    q, default_yes, q2 = worktree_prompts(info)
+    if not (sys.stdin.isatty() and sys.stdout.isatty()):
+        pend = f" (pending work: {'; '.join(info['pending'])})" if info["pending"] else " (clean)"
+        print(f"worktree {tilde(info['root'])} ({info['label']}) kept{pend}; remove it with: git worktree remove{' --force' if info['dirty'] else ''} {shlex.quote(info['root'])}")
+        return
+    answers = []
+    for i, question in enumerate([q] + ([q2] if q2 else [])):
+        yes = read_yn_tty(question, default_yes if i == 0 else False)   # one key, like the manager
+        answers.append(yes)
+        if not yes: break
+    print(worktree_remove_after_decision(info, worktree_decide(info, answers)))
 
 def kill(name, quiet=False):
     w, p0 = find(name)
@@ -1954,7 +2167,7 @@ def manager():
             if body.endswith("~"): return CSI_MAP.get(body.split(";")[0])
             return CSI_MAP.get(body[-1:])                               # A/B/C/D/H/F (modifiers ignored)
         bc = {"focus": False, "echo": "", "n": 0}
-        _herd_log(f"manager start pid={os.getpid()} version=0.6.36 (paste = text for the selected session, never commands: bracketed paste + 10 ms burst fallback; K/O/Q/A single press only; wheel_select={cfg('wheel_select')}; cwd poll every {cfg('cwd_refresh_s')}s + attach-verified window adoption; rows sorted: sort_sessions={cfg('sort_sessions')}; R: inline rename field, prefill selected; dock: regular frontmost-app windows only, dock.log; focus guard + selection follows session; event-woken loop, select=zoom only, dblclick/N/O/Z focus, overlays on the herd Space only, blocked=orange busy=teal selected=white)")
+        _herd_log(f"manager start pid={os.getpid()} version=0.6.37 (K offers to remove a clean linked worktree; paste = text for the selected session, never commands: bracketed paste + 10 ms burst fallback; K/O/Q/A single press only; wheel_select={cfg('wheel_select')}; cwd poll every {cfg('cwd_refresh_s')}s + attach-verified window adoption; rows sorted: sort_sessions={cfg('sort_sessions')}; R: inline rename field, prefill selected; dock: regular frontmost-app windows only, dock.log; focus guard + selection follows session; event-woken loop, select=zoom only, dblclick/N/O/Z focus, overlays on the herd Space only, blocked=orange busy=teal selected=white)")
         _herd_log(f"colours: blocked row={BLOCKED_256} outline={cfg('blocked_outline_rgb')!r}; busy row={WORKING_256} outline={cfg('working_outline_rgb')!r}; selection outline={cfg('outline_rgb')!r}")
         att_on = {}                                                    # session -> latched attention key
         hev = HerdrEvents(); last_rl = [time.time()]; att_seq = [0]
@@ -2021,6 +2234,40 @@ def manager():
                     if k_ in (127, 8, curses.KEY_BACKSPACE): v = v[:-1]; note = ""; continue
                     if 32 <= k_ < 127 and len(v) < 10: v += chr(k_); note = ""
             finally: curses.curs_set(0); scr.timeout(0); drawn[0] = None
+        def ask_yn(q, default_yes):
+            """0.6.37: one-key yes/no on the bottom line. Enter = the default ([Y/n] / [y/N]); y = yes, n = no;
+            Esc or Ctrl-C = no. A paste or key burst is ignored and can never answer."""
+            note = ""
+            try:
+                while True:
+                    H, W = scr.getmaxyx()
+                    put(H - 1, 0, " " * (W - 1)); put(H - 1, 0, q, C(3) | curses.A_BOLD)
+                    if note: put(H - 1, min(len(q) + 1, W - 2), note, curses.A_DIM)
+                    scr.refresh(); scr.timeout(-1)
+                    k_ = read_key(); scr.timeout(0)
+                    if os.environ.get("HERD_TEST_KEYLOG"): open(os.environ["HERD_TEST_KEYLOG"], "a").write(f"ask_yn {k_}\n")
+                    if k_ == PASTE: note = f"(paste of {len(pst['text'])} chars ignored)"; continue
+                    if k_ is None or k_ in (-1, curses.KEY_RESIZE): continue
+                    if k_ == curses.KEY_MOUSE:
+                        try: curses.getmouse()
+                        except curses.error: pass
+                        continue
+                    if k_ in (27, 3): return False
+                    if k_ in (10, 13, curses.KEY_ENTER): return default_yes
+                    if k_ in (ord("y"), ord("Y")): return True
+                    if k_ in (ord("n"), ord("N")): return False
+                    note = "(y / n / Enter)"
+            finally: scr.timeout(0); drawn[0] = None
+        def offer_worktree_removal(name, wsid, cwd, killed_msg):
+            """0.6.37: after K killed `name`: ask about its linked worktree (see worktree_offer)."""
+            off = worktree_offer(name, wsid, cwd)
+            if off is None: return killed_msg
+            if off["note"]: return f"{killed_msg}. {off['note']}"
+            info = off["info"]
+            q, default_yes, q2 = worktree_prompts(info)
+            answers = [ask_yn(f"{killed_msg}. {q}", default_yes)]
+            if answers[0] and q2: answers.append(ask_yn(q2, False))
+            return f"{killed_msg}. " + worktree_remove_after_decision(info, worktree_decide(info, answers))
         ed = {"on": False, "wsid": None, "orig": "", "buf": "", "pos": 0, "raw": b"", "cur": None, "all": False}   # R: inline rename field; all = prefill selected
         def edit_key(k):
             """One key into the rename field. Returns 'save', 'cancel' or None. Nothing here is ever a command."""
@@ -2461,7 +2708,14 @@ def manager():
                     if confirm(f"kill ALL {len(rows)} sessions? [y/N] "):
                         ks = killall(None, quiet=True); refocus_manager(); msg = f"killed {len(ks)}: " + " ".join(ks); last = 0
                     else: msg = "kill all cancelled"
-                elif ch == "K" and cur: kill(cur, quiet=True); refocus_manager(); msg = f"killed {cur}"; last = 0
+                elif ch == "K" and cur:
+                    snap_ = (None, "") if os.environ.get("HERD_TEST_SANDBOX") else session_live_cwd(cur)   # 0.6.37: live cwd before the kill
+                    if os.environ.get("HERD_TEST_SANDBOX") and os.environ.get("HERD_TEST_KILL_CWD"):
+                        snap_ = (None, os.environ["HERD_TEST_KILL_CWD"])   # test hook: pretend the killed fake session was here
+                    kill(cur, quiet=True); refocus_manager(); msg = f"killed {cur}"; last = 0
+                    if snap_[1]:
+                        try: msg = offer_worktree_removal(cur, snap_[0], snap_[1], msg)
+                        except (Exception, SystemExit) as e: msg = f"killed {cur}. worktree check skipped: {e}"
                 elif ch == "N":
                     if hidden[0]: hidden[0] = False; set_sessions_visible(True)   # unhide first
                     import contextlib, io
@@ -2505,7 +2759,11 @@ def main(a):
         new(name, d)
     elif c == "ls": ls()
     elif c == "open" and rest: open_(rest[0])
-    elif c == "kill" and rest: kill(rest[0])
+    elif c == "kill" and rest:
+        wsid_, cwd_ = session_live_cwd(rest[0])          # 0.6.37: read the live cwd before the session is gone
+        kill(rest[0])
+        try: worktree_offer_cli(rest[0], wsid_, cwd_)
+        except (Exception, SystemExit) as e: print(f"worktree check skipped: {e}")
     elif c == "killall": killall([x for x in rest if x != "--all"] or None)
     elif c == "copy" and rest: print(f"copied {copy_session(rest[0])} lines")
     elif c == "paste" and rest: print(f"pasted {paste_session(rest[0])} chars")
