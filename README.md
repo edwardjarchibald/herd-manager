@@ -191,6 +191,11 @@ outside a linked worktree, and worktrees already removed, behave exactly as befo
 - Removal is `git worktree remove [--force] <path>` followed by `git worktree prune`. The **branch is never
   deleted**.
 - Keys: one-key answers (`y` / `n` / Enter); a paste or key burst is ignored and can never answer.
+- Manager only (0.6.38): the bottom line shows just the question, no path or branch: `Remove worktree? (Y/n)`
+  when clean, `Pending changes. Remove worktree? (y/N)` when there is pending work, and
+  `Really force remove? (y/N)` for the second confirmation. Afterwards it shows `Worktree removed`,
+  `Worktree kept`, `Worktree in use, kept` or `Worktree locked, kept`. The path and the pending-work details
+  are written to `~/.cache/herd/focus.log`. `herd kill` keeps the detailed prompts below.
 - `herd kill` without a terminal (scripts, agents) never removes a worktree; it prints
   `worktree <path> (branch X) kept (clean); remove it with: git worktree remove <path>`.
 - `herd killall` is unchanged and never offers removal.

@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.6.38 - 2026-12-04
+
+### Changed
+- Manager K: the worktree-removal prompts and results are short, with no path, branch or detail, because the 0.6.37 lines (which started with `killed <name>.` and included the path and branch) were too long for the manager's bottom text area. Prompts: clean `Remove worktree? (Y/n)`; pending work `Pending changes. Remove worktree? (y/N)`; second confirmation `Really force remove? (y/N)`. Results: `Worktree removed`, `Worktree kept`, `Worktree in use, kept`, `Worktree locked, kept`, `! Worktree not removed`, `! Worktree check skipped`. The full path and reason are still logged to `~/.cache/herd/focus.log`. `herd kill` on the command line keeps its detailed prompts.
+
 ## 0.6.37 - 2026-12-04
 
 ### Added

@@ -1056,6 +1056,14 @@ def worktree_prompts(info):
           + f"? {kept}. [y/N] ") if (info["dirty"] or info["detached_unreferenced"]) else None
     return q, False, q2
 
+def manager_worktree_prompts(info):
+    """0.6.38: short prompts for the manager's bottom line (no path, branch or detail; Edward: just the question).
+    (question, default_yes, second_question or None); same answer rules as worktree_prompts()."""
+    q2 = "Really force remove? (y/N)" if (info["dirty"] or info["detached_unreferenced"]) else None
+    if not info["pending"]:
+        return "Remove worktree? (Y/n)", True, None
+    return "Pending changes. Remove worktree? (y/N)", False, q2
+
 def worktree_decide(info, answers):
     """Pure: answers = list of booleans from the prompt(s). Returns 'remove', 'force' or 'keep'."""
     q, default_yes, q2 = worktree_prompts(info)
@@ -2167,7 +2175,7 @@ def manager():
             if body.endswith("~"): return CSI_MAP.get(body.split(";")[0])
             return CSI_MAP.get(body[-1:])                               # A/B/C/D/H/F (modifiers ignored)
         bc = {"focus": False, "echo": "", "n": 0}
-        _herd_log(f"manager start pid={os.getpid()} version=0.6.37 (K offers to remove a clean linked worktree; paste = text for the selected session, never commands: bracketed paste + 10 ms burst fallback; K/O/Q/A single press only; wheel_select={cfg('wheel_select')}; cwd poll every {cfg('cwd_refresh_s')}s + attach-verified window adoption; rows sorted: sort_sessions={cfg('sort_sessions')}; R: inline rename field, prefill selected; dock: regular frontmost-app windows only, dock.log; focus guard + selection follows session; event-woken loop, select=zoom only, dblclick/N/O/Z focus, overlays on the herd Space only, blocked=orange busy=teal selected=white)")
+        _herd_log(f"manager start pid={os.getpid()} version=0.6.38 (K offers to remove a clean linked worktree, short prompts; paste = text for the selected session, never commands: bracketed paste + 10 ms burst fallback; K/O/Q/A single press only; wheel_select={cfg('wheel_select')}; cwd poll every {cfg('cwd_refresh_s')}s + attach-verified window adoption; rows sorted: sort_sessions={cfg('sort_sessions')}; R: inline rename field, prefill selected; dock: regular frontmost-app windows only, dock.log; focus guard + selection follows session; event-woken loop, select=zoom only, dblclick/N/O/Z focus, overlays on the herd Space only, blocked=orange busy=teal selected=white)")
         _herd_log(f"colours: blocked row={BLOCKED_256} outline={cfg('blocked_outline_rgb')!r}; busy row={WORKING_256} outline={cfg('working_outline_rgb')!r}; selection outline={cfg('outline_rgb')!r}")
         att_on = {}                                                    # session -> latched attention key
         hev = HerdrEvents(); last_rl = [time.time()]; att_seq = [0]
@@ -2262,12 +2270,16 @@ def manager():
             """0.6.37: after K killed `name`: ask about its linked worktree (see worktree_offer)."""
             off = worktree_offer(name, wsid, cwd)
             if off is None: return killed_msg
-            if off["note"]: return f"{killed_msg}. {off['note']}"
             info = off["info"]
-            q, default_yes, q2 = worktree_prompts(info)
-            answers = [ask_yn(f"{killed_msg}. {q}", default_yes)]
+            if off["note"]:
+                return "Worktree in use, kept" if info["others"] else "Worktree locked, kept"
+            q, default_yes, q2 = manager_worktree_prompts(info)
+            answers = [ask_yn(q, default_yes)]
             if answers[0] and q2: answers.append(ask_yn(q2, False))
-            return f"{killed_msg}. " + worktree_remove_after_decision(info, worktree_decide(info, answers))
+            decision = worktree_decide(info, answers)
+            result = worktree_remove_after_decision(info, decision)   # logs the path to focus.log
+            if result.startswith("!"): return "! Worktree not removed"
+            return "Worktree kept" if decision == "keep" else "Worktree removed"
         ed = {"on": False, "wsid": None, "orig": "", "buf": "", "pos": 0, "raw": b"", "cur": None, "all": False}   # R: inline rename field; all = prefill selected
         def edit_key(k):
             """One key into the rename field. Returns 'save', 'cancel' or None. Nothing here is ever a command."""
@@ -2715,7 +2727,7 @@ def manager():
                     kill(cur, quiet=True); refocus_manager(); msg = f"killed {cur}"; last = 0
                     if snap_[1]:
                         try: msg = offer_worktree_removal(cur, snap_[0], snap_[1], msg)
-                        except (Exception, SystemExit) as e: msg = f"killed {cur}. worktree check skipped: {e}"
+                        except (Exception, SystemExit) as e: msg = "! Worktree check skipped"; _herd_log(f"worktree check skipped after kill {cur}: {e}")
                 elif ch == "N":
                     if hidden[0]: hidden[0] = False; set_sessions_visible(True)   # unhide first
                     import contextlib, io
