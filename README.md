@@ -51,7 +51,7 @@ The installer symlinks `bin/herd` into `~/.local/bin` (it warns if that isn't on
 | `herd zoom <name>` | Toggle zoom on the session's window |
 | `herd kill <name>` | Kill a session and close its window. If it was in a linked git worktree, asks whether to remove that worktree (on a terminal; otherwise prints a hint) |
 | `herd killall [GLOB…]` | Kill **all** herdr sessions, or only names matching any glob (`'dev*'`). No confirmation |
-| `herd tile` | Retile herd windows now |
+| `herd tile` | Retile herd windows now (`--all`: also pull windows that were dragged to other displays back) |
 | `herd manager [--window]` | Run the manager TUI (`--window`: open/focus its window) |
 | `herd broadcast '<text>'` | Run text + Enter in every session that has an open window |
 | `herd cleanclip` | Strip trailing padding spaces from the clipboard |
@@ -141,7 +141,7 @@ Sessions are listed alphabetically (natural, case-insensitive; config `sort_sess
 | `K` | Kill the selected session (no prompt; a single deliberate press only: never from a paste, ignored if repeated within 0.5 s, as are `O`, `Q` and `A`). If the session was in a linked git worktree, the bottom line then offers to remove that worktree (see *Worktree removal after a kill*) |
 | `A` | Kill **all** sessions (asks: type `y` and Enter; a paste never confirms) |
 | `?` | Toggle the help overlay (Esc also closes it) |
-| `H` | Toggle hide: hide all herd session windows (not the manager, not other apps' windows) to see what's under them; H again shows them, retiled (zoom kept). O/N/Z unhide first |
+| `H` | Toggle hide: hide all herd session windows (not the manager, not other apps' windows) to see what's under them; H again shows them and re-snaps every herd window to its assigned rect, even one you moved by hand or dragged to another display (zoom kept). O/N/Z unhide first |
 | `F` | Focus toggle for the whole herd group (manager + every herd-tracked Terminal window, never other Terminal windows). First press: raises them all above other apps, manager frontmost with keyboard focus. Second press: re-activates every app that was in front of the group, in their original order, so the original top app is on top again and their windows cover the group (log: `~/.cache/herd/focus.log`). Nothing is minimized or hidden; click the manager to get it back. The outline hides while the group is behind |
 | `Q` | Quit the manager (sessions keep running) |
 | click `> click for broadcast` (bottom line) | Live broadcast: every keystroke goes to all sessions with an open window (drive vi in all of them at once); nothing is echoed |

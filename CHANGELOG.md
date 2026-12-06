@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.6.39 - 2026-12-06
+
+### Fixed
+- `herd manager --window` now puts the manager in its slot (top-left corner of the visible area, 8 px gap) of the display the mouse pointer is on, and that display becomes the desk (remembered as `desk_id` in `layout.json`). Before, the new window stayed wherever Terminal opened it unless it happened to be on the same display as the newest session window, and an already-open manager was only brought forward.
+- Windows landing in the wrong place on a multi-display Mac. Terminal's AppleScript `set bounds` is erratic on macOS 26: a window can land 8 px off, be flung to the bottom of another display, or move again on a second identical set. Placement now goes through the Accessibility API (`helper/herd-place.swift`, compiled on first use like the other helpers) which sets position and size and reads them back; AppleScript bounds remain the fallback for windows it cannot reach (hidden windows, no Accessibility for the caller). Size may differ from the request by up to one character cell (Terminal snaps to cells); the origin is exact. Mismatches are logged to `~/.cache/herd/focus.log`.
+- Top inset of a secondary display: `NSScreen.visibleFrame` can omit the menu bar there (visible == frame while the bar is drawn), so herd asked for rects 30 px too high and Terminal pushed them down. The window server's on-screen `Menubar` windows now decide the top inset of every display.
+- The manager's font fit puts the window back with the same exact placement.
+
+### Added
+- `H` (show) re-applies the layout to every herd window (manager and sessions), also one dragged to another display or moved by hand, so each returns to its assigned rect; zoom state is kept. `herd tile --all` does the same from the command line. A plain `herd tile` still leaves windows that are on other displays alone.
+- Display configuration changes (lid, plugging, arrangement) re-lay out all herd windows once, 1 s after the last change. Event-driven: `herd-scrim` forwards `NSApplicationDidChangeScreenParametersNotification` as a `screens` line, no polling. Skipped while the session windows are hidden with `H`.
+- Test hooks `HERD_TEST_MOUSE=x,y` (pointer position, top-left coordinates) and `HERD_TEST_MGR_CMD` (command the `--window` manager runs instead of `herd manager`).
+
 ## 0.6.38 - 2026-12-04
 
 ### Changed

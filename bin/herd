@@ -9,7 +9,7 @@ Name = herdr workspace label (stored in herdr itself; no side file).
   herd id <name>    print pane id (for herdr pane read/run)
   herd rename <name> <new>  manual display name (sticks; auto naming skips it)
   herd rename --auto <name> back to the automatic name
-  herd tile         retile herd-created Terminal windows (even grid) on the newest one's display
+  herd tile         retile herd-created Terminal windows (even grid) on the desk display; --all also pulls windows dragged to other displays back
   herd untile       placeholder (no-op)
   herd attach <name> (used inside herd windows) attach + clean up/retile on exit
   herd killall [GLOB...]  kill ALL herdr sessions (herd + external), or only names matching any glob; --all = no args
@@ -19,7 +19,7 @@ Name = herdr workspace label (stored in herdr itself; no side file).
   herd copy <name>  copy the session's full output to the clipboard (pbcopy)
   herd paste <name> paste the clipboard into the session as text, no Enter
   herd manager      curses session manager (run inside its own Terminal window)
-  herd manager --window   open/focus the manager window (left column of the tiling area)
+  herd manager --window   open/focus the manager window in the top-left corner of the display the mouse is on (that display becomes the desk)
 Only Terminal windows recorded in ~/.config/herd/windows.json are ever moved.
 
 Test hooks (environment variables, for headless testing of `herd manager`; unset in normal use):
@@ -430,9 +430,24 @@ ObjC.import('AppKit');
 function run(argv){
   var ids = JSON.parse(argv[0]), T = Application('Terminal'), res = {screens: [], windows: {}};
   var s = $.NSScreen.screens, mainH = s.objectAtIndex(0).frame.size.height;
+  res.ids = [];
   for (var i = 0; i < s.count; i++) { var v = s.objectAtIndex(i).visibleFrame;
-    // NSScreen: bottom-left origin, y up. Terminal bounds: top-left of main screen, y down.
-    res.screens.push([v.origin.x, mainH - (v.origin.y + v.size.height), v.size.width, v.size.height]); }
+    // NSScreen: bottom-left origin, y up, relative to the PRIMARY display (screens[0]). Terminal bounds: top-left of
+    // the primary display, y down: top = mainH - (origin.y + height) is right for displays at any offset/negative origin.
+    res.screens.push([v.origin.x, mainH - (v.origin.y + v.size.height), v.size.width, v.size.height]);
+    res.ids.push(parseInt(ObjC.unwrap(s.objectAtIndex(i).deviceDescription.objectForKey('NSScreenNumber')))); }
+  // 0.6.39: NSScreen.visibleFrame can omit the menu bar on a secondary display (macOS 26: visible == frame while the bar is
+  // really drawn there, Terminal then clamps every window 30 px lower than herd asked). The window server's on-screen
+  // 'Menubar' windows are the truth: inset the top of any screen whose visible top does not already clear its bar.
+  try { var wl = ObjC.castRefToObject($.CGWindowListCopyWindowInfo($.kCGWindowListOptionOnScreenOnly, 0));
+    for (var j = 0; j < wl.count; j++) { var w = wl.objectAtIndex(j);
+      if (ObjC.unwrap(w.objectForKey('kCGWindowOwnerName')) !== 'Window Server' || ObjC.unwrap(w.objectForKey('kCGWindowName')) !== 'Menubar') continue;
+      var mb = ObjC.deepUnwrap(w.objectForKey('kCGWindowBounds'));
+      for (var i = 0; i < s.count; i++) { var f = s.objectAtIndex(i).frame, ftop = mainH - (f.origin.y + f.size.height), sc = res.screens[i];
+        if (Math.abs(mb.Y - ftop) <= 2 && mb.X >= f.origin.x - 2 && mb.X < f.origin.x + f.size.width) {
+          var need = mb.Y + mb.Height - sc[1];
+          if (need > 0) { sc[1] += need; sc[3] -= need; } } } } } catch (e) {}
+  var m = $.NSEvent.mouseLocation; res.mouse = [m.x, mainH - m.y];       // the display Edward is working on
   if (T.running()) ids.forEach(function(id){ try { var b = T.windows.byId(id).bounds();
       res.windows[id] = [b.x, b.y, b.x + b.width, b.y + b.height]; } catch(e) {} });
   return JSON.stringify(res);
@@ -541,7 +556,9 @@ def fit_manager_font(wid, maxfs=None, minfs=None):
         except (OSError, ValueError): pass
     for size in range(maxfs, minfs - 1, -1):
         if size != fs:
-            subprocess.run(["osascript", "-e", f'tell application "Terminal"\n set font size of selected tab of window id {wid} to {size}\n set bounds of window id {wid} to {{{b}}}\nend tell'], capture_output=True)
+            subprocess.run(["osascript", "-e", f'tell application "Terminal" to set font size of selected tab of window id {wid} to {size}'], capture_output=True)
+            try: place({str(wid): [int(float(v)) for v in b.split(",")]})        # 0.6.39: font change resizes the window; put it back exactly
+            except (ValueError, SystemExit): pass
             fs, rows = get()
         if rows >= need: break
 
@@ -566,7 +583,54 @@ def layout_frames():
         _frames_cache[0] = mt
     return _frames_cache[1]
 
-def tile(quiet=False):
+def _snap_ok(have, want, tol=3, size_tol=24):
+    """Origin exact (tol px); size within a character cell: Terminal snaps window sizes to whole cells."""
+    return abs(have[0] - want[0]) <= tol and abs(have[1] - want[1]) <= tol and abs((have[2] - have[0]) - (want[2] - want[0])) <= size_tol and abs((have[3] - have[1]) - (want[3] - want[1])) <= size_tol
+
+_PLACE = {"bin": None, "tried": False}
+def _place_bin():
+    """helper/herd-place.swift compiled on first use into ~/.cache/herd (like the other helpers); None if that fails."""
+    if _PLACE["tried"]: return _PLACE["bin"]
+    _PLACE["tried"] = True
+    src = os.path.join(os.path.dirname(os.path.dirname(os.path.realpath(__file__))), "helper", "herd-place.swift")
+    binp = os.path.expanduser("~/.cache/herd/herd-place")
+    try:
+        if not os.path.exists(src): return None
+        if not os.path.exists(binp) or os.path.getmtime(binp) < os.path.getmtime(src):
+            os.makedirs(os.path.dirname(binp), exist_ok=True)
+            if subprocess.run(["swiftc", "-O", "-o", binp, src], capture_output=True, timeout=180).returncode: return None
+        _PLACE["bin"] = binp
+    except (OSError, subprocess.SubprocessError): pass
+    return _PLACE["bin"]
+
+def place(moves):
+    """Put herd's own Terminal windows at {window id (str): [l, t, r, b]}; returns {id: rect it really has}.
+    Terminal's AppleScript `set bounds` is unreliable with several displays on macOS 26 (8 px off, flung to another
+    display's edge, a repeated identical set moves it again), so herd-place sets AXPosition/AXSize and reads them back.
+    Windows it can't reach (hidden, no Accessibility for the caller) fall back to AppleScript bounds."""
+    have = {}
+    b = _place_bin()
+    if b and moves:
+        try:
+            r = subprocess.run([b, json.dumps(moves)], capture_output=True, text=True, timeout=30)
+            if r.returncode == 3: _herd_log("place: Accessibility not granted to the calling app; using AppleScript bounds")
+            elif r.returncode == 0: have = {k: v for k, v in json.loads(r.stdout or "{}").items()}
+        except (OSError, ValueError, subprocess.SubprocessError): pass
+    rest = {w: r for w, r in moves.items() if w not in have}
+    if rest:
+        _jxa(JXA_SET, rest)
+        try: have.update(json.loads(_jxa(JXA_QUERY, [int(w) for w in rest]))["windows"])
+        except (SystemExit, ValueError, KeyError): pass
+    return have
+
+def tile(quiet=False, desk=None, force=False):
+    """Lay out the herd windows on one display (the "desk").
+    desk="mouse": the desk is the display under the mouse pointer (0.6.39: `herd manager --window`); it is remembered
+      in layout.json (desk_id = NSScreenNumber) until another desk is chosen or that display goes away.
+    force=True: every herd window (manager + all sessions) is brought to the desk, even one dragged to another
+      display (0.6.39: H show, `herd tile --all`, display changes). Without it a window on another display is left alone.
+    Default desk: the display of a session window created in the last 20 s (a new window follows its display),
+      else the remembered desk, else the newest window's display (as before)."""
     recs = _locked(lambda d: dict(d))
     if not recs: return
     q = json.loads(_jxa(JXA_QUERY, [r["wid"] for r in recs.values()]))
@@ -584,8 +648,26 @@ def tile(quiet=False):
     newest = order[-1] if order else MGR
     target = screen_of(win(newest)) or q["screens"][0]
     zoomed = next((n for n in order if alive[n].get("zoom")), None)
-    same = [n for n in order if n != zoomed and screen_of(win(n)) == target]
-    has_mgr = MGR in alive and (not order or screen_of(win(MGR)) in (target, None))
+    ids_ = q.get("ids") or []
+    if os.environ.get("HERD_TEST_MOUSE"): q["mouse"] = [float(v) for v in os.environ["HERD_TEST_MOUSE"].split(",")]   # test hook: pointer x,y (top-left coords)
+    if desk == "mouse" and q.get("mouse"):
+        mx, my = q["mouse"]
+        target = next((sc for sc in q["screens"] if sc[0] <= mx < sc[0] + sc[2] and sc[1] <= my < sc[1] + sc[3]), None) or q["screens"][0]
+        force_mgr = True
+    else:
+        force_mgr = False
+        try: want_id = json.load(open(LAYOUT)).get("desk_id")
+        except Exception: want_id = None
+        pinned = next((sc for sc, i in zip(q["screens"], ids_) if i == want_id), None) if want_id is not None else None
+        fresh = bool(order) and time.time() - float(alive[newest].get("created") or 0) < 20
+        if pinned and not fresh: target = pinned
+    desk_id = next((i for sc, i in zip(q["screens"], ids_) if sc == target), None)
+    if force:
+        same = [n for n in order if n != zoomed]
+        has_mgr = MGR in alive
+    else:
+        same = [n for n in order if n != zoomed and screen_of(win(n)) == target]
+        has_mgr = MGR in alive and (force_mgr or not order or screen_of(win(MGR)) in (target, None))
     mrect, rects = layout(*target, len(same), manager=has_mgr)
     gx, gy, gw, gh = target
     if has_mgr: gx, gw = gx + GAP + MGR_W, gw - GAP - MGR_W
@@ -600,6 +682,7 @@ def tile(quiet=False):
         try: lay = json.load(open(LAYOUT))
         except Exception: lay = {}
         lay["term_area"] = [tx, ty, tx + tw, ty + th]
+        if desk_id is not None: lay["desk_id"] = desk_id
         fr = {n: list(r) for n, r in zip(same, rects)}
         if zoomed: fr[zoomed] = list(_zoom_rect(term_area))
         lay["frames"] = fr                   # herd-computed frame per session (tile rect or zoom rect) for the outlines
@@ -610,7 +693,10 @@ def tile(quiet=False):
     if has_mgr: moves[str(alive[MGR]["wid"])] = mrect
     if zoomed: moves[str(alive[zoomed]["wid"])] = _zoom_rect(term_area)
     changed = sum(1 for wid, r in moves.items() if [round(v) for v in q["windows"][wid]] != list(r))
-    _jxa(JXA_SET, moves)
+    if changed:
+        have = place(moves)                        # 0.6.39: exact placement through Accessibility (herd-place), AppleScript for what it can't reach
+        bad = {w: r for w, r in moves.items() if w in have and not _snap_ok([round(v) for v in have[w]], r)}
+        if bad: _herd_log(f"tile: {len(bad)} window(s) not at their rect: " + ", ".join(f"{w} have={[round(v) for v in have[w]]} want={list(r)}" for w, r in bad.items()))
     if has_mgr and dock_rect: fit_manager_font(alive[MGR]["wid"])
     if zoomed: raise_behind_manager(alive[zoomed]["wid"])      # zoomed stays on top of Terminal's stack
     if dock_rect: dock_raise()
@@ -762,12 +848,18 @@ def recorded(name):
     r = _locked(lambda d: d.get(name))
     return r if r and _win_alive(r["wid"]) else None
 
-def manager_window(tile_after=True):
+def manager_window(tile_after=True, desk=None):
+    """Open the manager window (or, if one is already tracked and alive, bring it forward). desk="mouse" (herd manager
+    --window, 0.6.39): the window ends up in the manager slot (top-left corner of the visible area) of the display the
+    mouse pointer is on, whether it is new or already existed."""
     r = recorded(MGR)
-    if r: focus_window(r["wid"]); return
-    wid = _open_window(f"clear; exec {os.path.abspath(sys.argv[0])} manager", "herd manager")
+    if r:
+        if desk: tile(quiet=True, desk=desk)
+        focus_window(r["wid"]); return
+    cmd_ = os.environ.get("HERD_TEST_MGR_CMD") or f"{os.path.abspath(sys.argv[0])} manager"      # test hook: stand-in command
+    wid = _open_window(f"clear; exec {cmd_}", "herd manager")
     _locked(lambda d: d.__setitem__(MGR, {"wid": wid, "created": time.time(), "role": "manager"}))
-    if tile_after: tile(quiet=True)
+    if tile_after: tile(quiet=True, desk=desk)
 
 JXA_FRONT = "ObjC.import('AppKit'); var a = $.NSWorkspace.sharedWorkspace.frontmostApplication; a.isNil() ? '' : a.processIdentifier"
 JXA_FRONT_BUNDLE = "ObjC.import('AppKit'); var a = $.NSWorkspace.sharedWorkspace.frontmostApplication; a.isNil() ? '' : (ObjC.unwrap(a.bundleIdentifier) + ' ' + a.processIdentifier)"
@@ -1584,7 +1676,7 @@ class Scrim:
     """Zoom scrim (helper/herd-scrim.swift): dark overlay over the terminal area, ordered directly below
     the zoomed window (so above the other herd terminals). Hidden when nothing is zoomed."""
     def __init__(self):
-        self.p = None; self.last = None; self.t = 0.0; self.why = "start"; self.apid = [None, 0]; self.act = None; self.rate = 0.0 if WAKE else 1.0
+        self.p = None; self.last = None; self.t = 0.0; self.why = "start"; self.apid = [None, 0]; self.act = None; self.scr = False; self.rate = 0.0 if WAKE else 1.0
         src = os.path.join(os.path.dirname(os.path.dirname(os.path.realpath(__file__))), "helper", "herd-scrim.swift")
         binp = os.path.expanduser("~/.cache/herd/herd-scrim")
         try:
@@ -1600,7 +1692,11 @@ class Scrim:
         try:
             for line in p.stdout:
                 if line.startswith("activated "): self.act = line.split()[1]; _wake()
+                elif line.startswith("screens"): self.scr = True; _wake()      # 0.6.39: NSApplicationDidChangeScreenParameters
         except (OSError, ValueError, IndexError): pass
+    def take_scr(self):
+        a, self.scr = self.scr, False
+        return a
     def take_act(self):
         a, self.act = self.act, None
         return a
@@ -2021,7 +2117,7 @@ def set_sessions_visible(visible):
         subprocess.run(["osascript", "-e", 'tell application "Terminal"\n  if it is running then\n' + "\n".join(lines) + "\n  end if\nend tell"],
                        capture_output=True)
         if visible:
-            tile(quiet=True); refocus_manager()
+            tile(quiet=True, force=True); refocus_manager()        # 0.6.39: every herd window back in its slot, even one moved by hand
     return len(wids)
 
 def _bpaste_off():
@@ -2175,7 +2271,7 @@ def manager():
             if body.endswith("~"): return CSI_MAP.get(body.split(";")[0])
             return CSI_MAP.get(body[-1:])                               # A/B/C/D/H/F (modifiers ignored)
         bc = {"focus": False, "echo": "", "n": 0}
-        _herd_log(f"manager start pid={os.getpid()} version=0.6.38 (K offers to remove a clean linked worktree, short prompts; paste = text for the selected session, never commands: bracketed paste + 10 ms burst fallback; K/O/Q/A single press only; wheel_select={cfg('wheel_select')}; cwd poll every {cfg('cwd_refresh_s')}s + attach-verified window adoption; rows sorted: sort_sessions={cfg('sort_sessions')}; R: inline rename field, prefill selected; dock: regular frontmost-app windows only, dock.log; focus guard + selection follows session; event-woken loop, select=zoom only, dblclick/N/O/Z focus, overlays on the herd Space only, blocked=orange busy=teal selected=white)")
+        _herd_log(f"manager start pid={os.getpid()} version=0.6.39 (herd manager --window opens on the display under the mouse, exact AX placement via herd-place, H show re-snaps every herd window, display changes re-lay out; K offers to remove a clean linked worktree, short prompts; paste = text for the selected session, never commands: bracketed paste + 10 ms burst fallback; K/O/Q/A single press only; wheel_select={cfg('wheel_select')}; cwd poll every {cfg('cwd_refresh_s')}s + attach-verified window adoption; rows sorted: sort_sessions={cfg('sort_sessions')}; R: inline rename field, prefill selected; dock: regular frontmost-app windows only, dock.log; focus guard + selection follows session; event-woken loop, select=zoom only, dblclick/N/O/Z focus, overlays on the herd Space only, blocked=orange busy=teal selected=white)")
         _herd_log(f"colours: blocked row={BLOCKED_256} outline={cfg('blocked_outline_rgb')!r}; busy row={WORKING_256} outline={cfg('working_outline_rgb')!r}; selection outline={cfg('outline_rgb')!r}")
         att_on = {}                                                    # session -> latched attention key
         hev = HerdrEvents(); last_rl = [time.time()]; att_seq = [0]
@@ -2189,9 +2285,10 @@ def manager():
         zs = {"name": None, "since": 0.0, "done": True}; lclick = {"idx": None, "t": 0.0}               # auto-zoom-on-select state
         nz = {"name": None, "t": 0.0, "seen": 0.0, "why": "new"}                     # N: select + zoom the new session's window
         hidden = [False]                                               # H: session windows hidden
+        scr_due = [0.0]                                                # display change seen: re-layout due at this time
         gf = {"on": False, "stack": [], "behind": False, "t": 0.0, "pt": 0.0}                                 # F: herd group focus state
         HELP = [["(N) new", "(O) open/detach", "(Z) toggle zoom", "(R) rename"],
-                ["(K) kill", "(A) killall", "(Q) quit", "(H) toggle hide", "(?) help", "(F) toggle focus"]]
+                ["(K) kill", "(A) killall", "(Q) quit", "(H) hide / show+refresh", "(?) help", "(F) toggle focus"]]
         def wrap_items(items, width):
             """Greedy pack items (2-space separated) into lines <= width; never truncates."""
             lines, cur_ = [], ""
@@ -2369,6 +2466,15 @@ def manager():
                 else: r_["att"] = None
                 _herd_log(f"status applied {_ms(t_)} {r_['name']} {pid_}: {old_ or '-'} -> {st_} att={r_['att']} (+{(time.time() - t_) * 1000:.0f} ms)")
             sel = max(0, min(sel, len(rows) - 1))
+            if scrim and scrim.take_scr(): scr_due[0] = time.time() + 1.0      # 0.6.39: displays changed (lid, plug, arrangement): settle 1 s, then re-lay out
+            if scr_due[0] and time.time() >= scr_due[0]:
+                scr_due[0] = 0.0
+                if not hidden[0]:
+                    try:
+                        with keep_front(): tile(quiet=True, force=True)
+                        _herd_log("display configuration changed: herd windows re-laid out")
+                    except (Exception, SystemExit) as e_: _herd_log(f"display change retile failed: {e_}")
+                    last = 0
             act_ = scrim.take_act() if scrim else None
             act_ev = bool(scrim and scrim.p)                             # helper forwards NSWorkspace activations
             if act_ is not None: fr["t"] = 0.0                          # 0.6.36: front app changed: recheck before the next wheel
@@ -2547,6 +2653,7 @@ def manager():
             now_ = time.time(); dl_ = []
             if rows and cfg("zoom_on_select") and not hidden[0] and not gf["behind"] and not zs["done"]: dl_.append(zs["since"] + (0.4 if zs.get("click") else 0.25))     # select-zoom debounce
             if nz["name"]: dl_.append(nz["seen"] + 0.5 if nz["seen"] and nz["seen"] + 0.5 > now_ else nz["t"] + 15)            # new-session settle / give up
+            if scr_due[0]: dl_.append(scr_due[0])                                                   # display-change settle
             if msg: dl_.append(msg_seen[1] + 4.01)                                                  # status message expiry
             if outline and outline.pend: dl_.append(outline.pend)                                   # frame-less window: bounds lookup retried at <= 1/s
             if not act_ev: dl_.append(now_ + 1.0)                                                  # no scrim helper: old 1 s front-app checks
@@ -2699,7 +2806,7 @@ def manager():
                 elif ch == "H":
                     hidden[0] = not hidden[0]
                     n_ = set_sessions_visible(not hidden[0]); sel_seen[0] = None; last = 0
-                    msg = (f"hid {n_} windows (H shows them)" if hidden[0] else f"showing {n_} windows")
+                    msg = (f"hid {n_} windows (H shows them)" if hidden[0] else f"showing {n_} windows, positions refreshed")
                 elif k == 27 and show_help[0]: show_help[0] = False
                 elif k in (curses.KEY_DOWN,) or ch == "j": sel += 1
                 elif k in (curses.KEY_UP,) or ch == "k": sel -= 1
@@ -2784,11 +2891,11 @@ def main(a):
     elif c == "cleanclip": print(f"cleanclip: removed {clean_clip()} padding chars")
     elif c == "broadcast" and rest:
         ns = broadcast(" ".join(rest)); print(f"sent to {len(ns)} sessions: " + ", ".join(ns))
-    elif c == "tile": tile()
+    elif c == "tile": tile(force="--all" in rest)
     elif c == "untile": print("untile: no-op placeholder")
     elif c == "attach" and rest: attach(rest[0])
     elif c == "_layout": [print(i, layout(*map(int, rest[:4]), i, manager=True)) for i in range(1, 7)] if "--manager" in rest else [print(i, grid(*map(int, rest[:4]), i)) for i in range(1, 10)]
-    elif c == "manager": manager_window() if "--window" in rest else manager()
+    elif c == "manager": manager_window(desk="mouse") if "--window" in rest else manager()
     elif c == "rename" and len(rest) == 2 and rest[0] == "--auto": print(rename_auto(rest[1]))
     elif c == "rename" and len(rest) == 2: rename(*rest)
     elif c == "names":   # one auto-naming pass (--dry-run to preview)

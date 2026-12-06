@@ -5,6 +5,7 @@
 // so it sits above the other herd terminals but under the zoomed one.
 // 0.6.20: fully event-driven, no timer and no window-list search. It re-orders itself only on:
 //   - a command from the manager (zoom / selection / layout change; "order" = re-order only)
+//   - (stdout `screens` on a screen-parameter change wakes the manager's re-layout)
 //   - NSWorkspace app activation (+ one 0.15 s follow-up, Terminal raises its windows after posting it), active-Space change, wake; NSApplication screen-parameter change
 //   - exit of the zoomed window's `herdr terminal attach` client (DispatchSource process watch): closing
 //     the Terminal window kills that client, so the scrim hides at once.
@@ -108,6 +109,7 @@ wnc.addObserver(forName: NSWorkspace.activeSpaceDidChangeNotification, object: n
 }
 wnc.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { _ in reorder("wake") }
 NotificationCenter.default.addObserver(forName: NSApplication.didChangeScreenParametersNotification, object: nil, queue: .main) { _ in
+    emit("screens")      // 0.6.39: the manager re-lays out every herd window on its desk display (event, no polling)
     if !lastParams.isEmpty { apply(lastParams.map { String($0) }.joined(separator: " ")) } else { reorder("screens changed") }
 }
 app.run()
