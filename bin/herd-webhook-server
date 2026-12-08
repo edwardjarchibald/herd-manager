@@ -94,10 +94,11 @@ def _notify_mac(payload, cfg):
         return
     on = set(cfg.get("notify_on") or ["done", "blocked"])
     st = payload.get("new_status") or ""
-    if st not in on:
+    prev = payload.get("previous_status") or ""
+    finish_idle = _finish_idle(payload)
+    if st not in on and not finish_idle:
         return
     session = payload.get("session") or "?"
-    prev = payload.get("previous_status") or ""
     title = "Herd: needs attention" if st == "blocked" else "Herd: agent done"
     body = f"{session}: {prev or '-'} → {st}"
     if payload.get("agent_kind"):
@@ -173,9 +174,15 @@ def _forward_deliver(url, secret, payload):
     _server_log(f"forward: dropped {session} {status}")
 
 
+def _finish_idle(payload):
+    """Focused finish: Herdr reports working -> idle instead of done. done -> idle is not a finish."""
+    return (payload.get("new_status") or "") == "idle" and (payload.get("previous_status") or "") == "working"
+
+
 def _maybe_forward(payload, cfg):
     try:
-        if (payload.get("new_status") or "") not in FORWARD_STATUSES:
+        st = payload.get("new_status") or ""
+        if st not in FORWARD_STATUSES and not _finish_idle(payload):
             return
         target = _forward_target(cfg)
         if not target:

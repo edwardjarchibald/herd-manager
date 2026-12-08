@@ -1510,11 +1510,11 @@ def _webhook_deliver(url, secret, payload):
     _herd_log(f"webhook: dropped {payload.get('session')} {payload.get('new_status')}")
 
 class WebhookNotifier:
-    """Background POST on agent-status transitions (working, done, blocked).
+    """Background POST on agent-status transitions (working, done, blocked, and working->idle).
 
-    Only the first manager snapshot is a quiet baseline. Later structural snapshots and herdr reconnects
-    diff against the last observed status so changes are not lost when pane.agent_status_changed events
-    are discarded ahead of sessions()."""
+    Herdr reports a focused session's finish as idle, not done. working->idle is that finish.
+    done->idle is a finished session being viewed and is not posted. Only the first manager snapshot
+    is a quiet baseline."""
     NOTIFY = frozenset({"done", "blocked", "working"})
 
     def __init__(self):
@@ -1570,10 +1570,18 @@ class WebhookNotifier:
             return True
         return self._seq_refines(prev, new_att)
 
+    def _finish_idle(self, old, new):
+        """Focused finish: Herdr reports working -> idle instead of done."""
+        return old == "working" and new == "idle"
+
     def _diff_row(self, row):
         prev = self._observed.get(row["name"], {"status": "", "att": None})
         old_st, old_att = prev["status"], prev.get("att")
         new_st, new_att = row.get("agent", ""), row.get("att")
+        if self._finish_idle(old_st, new_st):
+            if self._posted_turn.get(row["name"]) != "idle-from-working":
+                self._emit(row, old_st, new_st, None, time.time())
+            return
         if new_st not in self.NOTIFY:
             return
         if old_st != new_st:
@@ -1588,6 +1596,13 @@ class WebhookNotifier:
 
     def on_agent_status(self, row, old, new, seq, event_t):
         if not row.get("is_agent"): return
+        if self._finish_idle(old, new):
+            if self._posted_turn.get(row["name"]) == "idle-from-working":
+                self._observe(row)
+                return
+            self._emit(row, old, new, seq, event_t)
+            self._observe(row)
+            return
         if new not in self.NOTIFY: return
         new_att = row.get("att")
         key = self._att_key(new, seq, new_att)
@@ -1606,7 +1621,8 @@ class WebhookNotifier:
         key = self._att_key(new, seq, new_att)
         cfg_ = _webhook_config()
         if not cfg_:
-            if new in ("done", "blocked"): self._posted_turn[name] = key
+            if self._finish_idle(old, new): self._posted_turn[name] = "idle-from-working"
+            elif new in ("done", "blocked"): self._posted_turn[name] = key
             elif new == "working": self._posted_turn[name] = "working"
             return
         seq_s = ""
@@ -1628,7 +1644,8 @@ class WebhookNotifier:
             "timestamp": time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime(ts)) + time.strftime("%z", time.localtime(ts)),
         }
         url, secret = cfg_["url"], cfg_["secret"]
-        if new in ("done", "blocked"): self._posted_turn[name] = key
+        if self._finish_idle(old, new): self._posted_turn[name] = "idle-from-working"
+        elif new in ("done", "blocked"): self._posted_turn[name] = key
         elif new == "working": self._posted_turn[name] = "working"
         import threading
         if _WEBHOOK_POST:
@@ -2445,7 +2462,7 @@ def manager():
             if body.endswith("~"): return CSI_MAP.get(body.split(";")[0])
             return CSI_MAP.get(body[-1:])                               # A/B/C/D/H/F (modifiers ignored)
         bc = {"focus": False, "echo": "", "n": 0}
-        _herd_log(f"manager start pid={os.getpid()} version=0.6.42 (herd manager --window opens on the display under the mouse, exact AX placement via herd-place, H show re-snaps every herd window, display changes re-lay out; K offers to remove a clean linked worktree, short prompts; paste = text for the selected session, never commands: bracketed paste + 10 ms burst fallback; K/O/Q/A single press only; wheel_select={cfg('wheel_select')}; cwd poll every {cfg('cwd_refresh_s')}s + attach-verified window adoption; rows sorted: sort_sessions={cfg('sort_sessions')}; R: inline rename field, prefill selected; dock: regular frontmost-app windows only, dock.log; focus guard + selection follows session; event-woken loop, select=zoom only, dblclick/N/O/Z focus, overlays on the herd Space only, blocked=orange busy=teal selected=white; optional ~/.config/herd/webhook.json agent-status POSTs)")
+        _herd_log(f"manager start pid={os.getpid()} version=0.6.43 (herd manager --window opens on the display under the mouse, exact AX placement via herd-place, H show re-snaps every herd window, display changes re-lay out; K offers to remove a clean linked worktree, short prompts; paste = text for the selected session, never commands: bracketed paste + 10 ms burst fallback; K/O/Q/A single press only; wheel_select={cfg('wheel_select')}; cwd poll every {cfg('cwd_refresh_s')}s + attach-verified window adoption; rows sorted: sort_sessions={cfg('sort_sessions')}; R: inline rename field, prefill selected; dock: regular frontmost-app windows only, dock.log; focus guard + selection follows session; event-woken loop, select=zoom only, dblclick/N/O/Z focus, overlays on the herd Space only, blocked=orange busy=teal selected=white; optional ~/.config/herd/webhook.json agent-status POSTs)")
         _herd_log(f"colours: blocked row={BLOCKED_256} outline={cfg('blocked_outline_rgb')!r}; busy row={WORKING_256} outline={cfg('working_outline_rgb')!r}; selection outline={cfg('outline_rgb')!r}")
         att_on = {}                                                    # session -> latched attention key
         hev = HerdrEvents(); last_rl = [time.time()]; att_seq = [0]

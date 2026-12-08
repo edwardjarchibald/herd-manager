@@ -200,6 +200,52 @@ class WebhookTests(unittest.TestCase):
         threading.Event().wait(1.2)
         os.unlink(cfg)
 
+    def test_working_to_idle_is_a_finish(self):
+        wh = self.herd.WebhookNotifier()
+        posts = []
+        self.herd._WEBHOOK_POST = lambda _u, _s, p: posts.append(p)
+        cfg = self._cfg()
+        row = {"name": "ee-1349", "is_agent": True, "agent_kind": "claude", "pane": "p", "wsid": "w", "agent": "working"}
+        wh.after_structural([row], 1, True)
+        idle = dict(row, agent="idle", att=None)
+        wh.on_agent_status(idle, "working", "idle", None, None)
+        wh.on_agent_status(idle, "idle", "idle", None, None)
+        self.assertEqual(len(posts), 1)
+        self.assertEqual(posts[0]["previous_status"], "working")
+        self.assertEqual(posts[0]["new_status"], "idle")
+        self.assertEqual(posts[0]["session"], "ee-1349")
+        os.unlink(cfg)
+
+    def test_done_to_idle_is_not_a_finish(self):
+        wh = self.herd.WebhookNotifier()
+        posts = []
+        self.herd._WEBHOOK_POST = lambda _u, _s, p: posts.append(p)
+        cfg = self._cfg()
+        row = {"name": "ee-1349", "is_agent": True, "agent_kind": "c", "pane": "p", "wsid": "w", "agent": "done", "att": "done:4"}
+        wh.after_structural([row], 1, True)
+        wh.on_agent_status(dict(row, agent="idle", att=None), "done", "idle", None, None)
+        wh.after_structural([dict(row, agent="idle", att=None)], 1, False)
+        self.assertEqual(posts, [])
+        os.unlink(cfg)
+
+    def test_idle_without_working_is_not_a_finish(self):
+        wh = self.herd.WebhookNotifier()
+        posts = []
+        self.herd._WEBHOOK_POST = lambda _u, _s, p: posts.append(p)
+        cfg = self._cfg()
+        row = {"name": "s", "is_agent": True, "agent_kind": "c", "pane": "p", "wsid": "w", "agent": "blocked"}
+        wh.after_structural([row], 1, True)
+        wh.on_agent_status(dict(row, agent="idle"), "blocked", "idle", None, None)
+        wh.on_agent_status(dict(row, agent="idle"), "", "idle", None, None)
+        self.assertEqual(posts, [])
+        os.unlink(cfg)
+
+    def test_working_to_idle_without_config_is_quiet(self):
+        wh = self.herd.WebhookNotifier()
+        os.environ["HERD_WEBHOOK_CONFIG"] = os.path.join(tempfile.gettempdir(), "herd-webhook-missing-unittest.json")
+        row = {"name": "s", "is_agent": True, "agent_kind": "c", "pane": "p", "wsid": "w"}
+        wh.on_agent_status(row, "working", "idle", None, None)
+
     def test_no_agent_row_skipped(self):
         wh = self.herd.WebhookNotifier()
         posts = []
