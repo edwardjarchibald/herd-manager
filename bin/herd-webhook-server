@@ -38,6 +38,10 @@ DEFAULTS = {
 }
 FORWARD_STATUSES = frozenset({"done", "blocked"})
 FORWARD_PLACEHOLDER_SECRET = "REPLACE_WITH_ROUTINE_SECRET"
+_NOTIFY_HOOK = None
+_DELIVERY_LOCK = __import__("threading").Lock()
+_FORWARD_KICK = __import__("threading").Event()
+_FORWARD_DRAINER = False
 
 class _State:
     recent = collections.deque(maxlen=DEFAULTS["max_recent"])
@@ -90,13 +94,18 @@ def _append_log(path, rec):
 
 
 def _notify_mac(payload, cfg):
-    if not cfg.get("notify") or sys.platform != "darwin":
+    if not cfg.get("notify"):
         return
     on = set(cfg.get("notify_on") or ["done", "blocked"])
     st = payload.get("new_status") or ""
     prev = payload.get("previous_status") or ""
     finish_idle = _finish_idle(payload)
     if st not in on and not finish_idle:
+        return
+    if _NOTIFY_HOOK:
+        _NOTIFY_HOOK(payload)
+        return
+    if sys.platform != "darwin":
         return
     session = payload.get("session") or "?"
     title = "Herd: needs attention" if st == "blocked" else "Herd: agent done"
@@ -110,6 +119,42 @@ def _notify_mac(payload, cfg):
         pass
 
 
+def _delivery_path():
+    return os.environ.get("HERD_WEBHOOK_STATE") or os.path.expanduser("~/.cache/herd/webhook-delivery.json")
+
+def _delivery_read():
+    try:
+        data = json.load(open(_delivery_path()))
+        events = data.get("events") if isinstance(data, dict) else None
+        return events if isinstance(events, dict) else {}
+    except (OSError, json.JSONDecodeError, TypeError, AttributeError):
+        return {}
+
+def _delivery_write(events):
+    path = _delivery_path()
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    if len(events) > 2000:
+        for key in list(events):
+            if len(events) <= 2000:
+                break
+            ev = events[key]
+            if ev.get("forwarded") or not ev.get("needs_forward"):
+                events.pop(key, None)
+    tmp = path + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump({"events": events}, f)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, path)
+
+def _event_id(payload):
+    eid = str(payload.get("event_id") or "").strip()
+    return eid or ("anon-" + __import__("uuid").uuid4().hex)
+
+def _wants_forward(payload):
+    st = payload.get("new_status") or ""
+    return st in FORWARD_STATUSES or _finish_idle(payload)
+
 def _ingest(body, cfg):
     try:
         payload = json.loads(body.decode("utf-8") if isinstance(body, bytes) else body)
@@ -117,6 +162,22 @@ def _ingest(body, cfg):
         return None, "invalid JSON"
     if not isinstance(payload, dict):
         return None, "JSON object required"
+    payload = dict(payload)
+    payload["event_id"] = _event_id(payload)
+    eid = payload["event_id"]
+    needs = _wants_forward(payload) and _forward_target(cfg) is not None
+    with _DELIVERY_LOCK:
+        events = _delivery_read()
+        seen = events.get(eid)
+        if seen:
+            duplicate = True
+        else:
+            duplicate = False
+            events[eid] = {"payload": payload, "notified": True, "needs_forward": needs, "forwarded": False}
+            _delivery_write(events)
+    if duplicate:
+        _server_log(f"webhook: duplicate {eid} {payload.get('session')} {payload.get('new_status')}")
+        return payload, None
     rec = {"received_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "payload": payload}
     with STATE.lock:
         STATE.recent.append(rec)
@@ -126,7 +187,8 @@ def _ingest(body, cfg):
     except OSError:
         pass
     _notify_mac(payload, cfg)
-    _maybe_forward(payload, cfg)
+    if needs:
+        _forward_ensure()
     return payload, None
 
 
@@ -159,39 +221,95 @@ def _forward_once(url, secret, payload, timeout=4.0):
         resp.read()
 
 
-def _forward_deliver(url, secret, payload):
-    session = payload.get("session") or "?"
-    status = payload.get("new_status") or "?"
-    for attempt, wait in enumerate((0.0, 0.4)):
-        if wait:
-            time.sleep(wait)
+def _forward_retry_s():
+    try:
+        return max(0.05, float(os.environ.get("HERD_WEBHOOK_FORWARD_RETRY_S", "0.4")))
+    except ValueError:
+        return 0.4
+
+
+def _forward_pending():
+    with _DELIVERY_LOCK:
+        events = _delivery_read()
+        return [(eid, ev) for eid, ev in events.items() if ev.get("needs_forward") and not ev.get("forwarded")]
+
+
+def _forward_mark(eid):
+    with _DELIVERY_LOCK:
+        events = _delivery_read()
+        ev = events.get(eid)
+        if not ev:
+            return
+        ev["forwarded"] = True
+        events[eid] = ev
+        _delivery_write(events)
+
+
+def _forward_drain_all():
+    """POST each pending forward once per acknowledgement. Returns how many succeeded."""
+    sent = 0
+    while True:
+        pending = _forward_pending()
+        target = _forward_target(STATE.cfg)
+        if not pending or not target:
+            return sent
+        eid, ev = pending[0]
+        payload = ev.get("payload") or {}
+        url, secret = target
         try:
             _forward_once(url, secret, payload)
-            _server_log(f"forward: posted {session} {status}")
-            return
         except Exception as e:
-            _server_log(f"forward: failed ({type(e).__name__}) attempt {attempt + 1} {session} {status}")
-    _server_log(f"forward: dropped {session} {status}")
+            _server_log(f"forward: failed ({type(e).__name__}) {payload.get('session')} {payload.get('new_status')} id={eid}")
+            return sent
+        _forward_mark(eid)
+        _server_log(f"forward: posted {payload.get('session')} {payload.get('new_status')} id={eid}")
+        sent += 1
+
+
+def _forward_drainer():
+    delay = _forward_retry_s()
+    while True:
+        try:
+            sent = _forward_drain_all()
+        except Exception as e:
+            _server_log(f"forward: drainer ({type(e).__name__})")
+            sent = 0
+        pending = bool(_forward_pending()) and _forward_target(STATE.cfg) is not None
+        if sent:
+            delay = _forward_retry_s()
+        if not pending:
+            _FORWARD_KICK.wait()
+            _FORWARD_KICK.clear()
+            delay = _forward_retry_s()
+            continue
+        if _FORWARD_KICK.wait(delay):
+            _FORWARD_KICK.clear()
+        delay = min(max(delay * 2, _forward_retry_s()), 30.0)
+
+
+def _forward_ensure():
+    global _FORWARD_DRAINER
+    import threading
+    with _DELIVERY_LOCK:
+        start = not _FORWARD_DRAINER
+        if start:
+            _FORWARD_DRAINER = True
+    if start:
+        threading.Thread(target=_forward_drainer, daemon=True).start()
+    _FORWARD_KICK.set()
+
+
+def _delivery_resume():
+    """After a restart, finish forwards that were accepted but not acknowledged. Do not notify again."""
+    pending = _forward_pending()
+    if pending:
+        _server_log(f"forward: resuming {len(pending)} pending")
+        _forward_ensure()
 
 
 def _finish_idle(payload):
     """Focused finish: Herdr reports working -> idle instead of done. done -> idle is not a finish."""
     return (payload.get("new_status") or "") == "idle" and (payload.get("previous_status") or "") == "working"
-
-
-def _maybe_forward(payload, cfg):
-    try:
-        st = payload.get("new_status") or ""
-        if st not in FORWARD_STATUSES and not _finish_idle(payload):
-            return
-        target = _forward_target(cfg)
-        if not target:
-            return
-        url, secret = target
-        import threading
-        threading.Thread(target=_forward_deliver, args=(url, secret, dict(payload)), daemon=True).start()
-    except Exception as e:
-        _server_log(f"forward: skipped ({type(e).__name__})")
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -260,6 +378,7 @@ def run_server(foreground=True):
         print(f"herd-webhook-server: warning: no secret in {SERVER_CFG}", file=sys.stderr)
     httpd = ThreadingHTTPServer((host, port), Handler)
     httpd.herd_cfg = cfg
+    _delivery_resume()
     print(f"herd-webhook-server: listening http://{host}:{port}{cfg.get('path', DEFAULTS['path'])}")
     try:
         httpd.serve_forever()

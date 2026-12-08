@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.6.44 - 2026-12-08
+
+### Changed
+- Herd session events are delivered at least once. The manager keeps each post in `~/.cache/herd/webhook-outbox.json` until the local webhook server acknowledges it, including across a manager reload or restart. The local server keeps a forward in `~/.cache/herd/webhook-delivery.json` until the forward URL acknowledges it, including across a webhook server restart. Each event has an `event_id`. A repeat of an event the server has already accepted is acknowledged again, but it does not notify again and it does not forward again. A missing, empty, or unreadable webhook config is still a quiet no-op and queues nothing. `working` is still local only. `done`, `blocked`, and `working` to `idle` are still the forwards. `done` to `idle` is still not a finish.
+
 ## 0.6.43 - 2026-12-08
 
 ### Fixed

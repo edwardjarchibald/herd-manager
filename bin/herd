@@ -35,7 +35,7 @@ Test hooks (environment variables, for headless testing of `herd manager`; unset
   HERD_WEBHOOK_CONFIG=<file>  webhook notifier reads this instead of ~/.config/herd/webhook.json (tests)
   HERD_TEST_LOG=<file>        manager/herd log path (tests: keep ~/.cache/herd/focus.log untouched)
 """
-import json, os, re, shlex, subprocess, sys, time, fcntl
+import json, os, re, shlex, subprocess, sys, time, fcntl, uuid
 
 # ---- configuration: ~/.config/herd/config.json (plain JSON; "_doc" holds one-line descriptions) ----
 CFGFILE = os.path.expanduser("~/.config/herd/config.json")
@@ -1489,25 +1489,132 @@ def _webhook_hostname():
         return ""
 
 def _webhook_http_post(url, secret, payload, timeout=4.0):
-    import urllib.error, urllib.request
+    import urllib.request
     body = json.dumps(payload).encode("utf-8")
     headers = {"Content-Type": "application/json"}
     if secret: headers["Authorization"] = f"Bearer {secret}"
     req = urllib.request.Request(url, data=body, headers=headers, method="POST")
-    urllib.request.urlopen(req, timeout=timeout).read()
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        resp.read()
+
+def _webhook_outbox_path():
+    return os.environ.get("HERD_WEBHOOK_OUTBOX") or os.path.expanduser("~/.cache/herd/webhook-outbox.json")
+
+def _webhook_retry_s():
+    try: return max(0.05, float(os.environ.get("HERD_WEBHOOK_RETRY_S", "0.4")))
+    except ValueError: return 0.4
+
+_WEBHOOK_OUTBOX_LOCK = __import__("threading").Lock()
+_WEBHOOK_INFLIGHT = set()
+_WEBHOOK_KICK = __import__("threading").Event()
+_WEBHOOK_DRAINER = False
+
+def _webhook_outbox_read():
+    try:
+        data = json.load(open(_webhook_outbox_path()))
+        return data if isinstance(data, dict) else {}
+    except (OSError, json.JSONDecodeError, TypeError):
+        return {}
+
+def _webhook_outbox_write(data):
+    path = _webhook_outbox_path()
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = path + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(data, f)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, path)
 
 def _webhook_deliver(url, secret, payload):
-    """One POST with a short retry; never raises to the manager loop."""
-    for attempt, wait in enumerate((0.0, 0.4)):
-        if wait: time.sleep(wait)
+    """One POST. Returns True on acknowledgement. Never raises."""
+    try:
+        fn = _WEBHOOK_POST or _webhook_http_post
+        fn(url, secret, payload)
+    except Exception as e:
+        _herd_log(f"webhook: post failed ({type(e).__name__}) {payload.get('session')} {payload.get('new_status')} id={payload.get('event_id')}")
+        return False
+    _herd_log(f"webhook: posted {payload.get('session')} {payload.get('previous_status') or '-'} -> {payload.get('new_status')} id={payload.get('event_id')}")
+    return True
+
+def _webhook_drain_all():
+    """Send pending outbox events. A failed POST stays queued. Returns how many were acknowledged."""
+    sent = 0
+    while True:
+        cfg = _webhook_config()
+        with _WEBHOOK_OUTBOX_LOCK:
+            data = _webhook_outbox_read()
+            eid = next((k for k in data if k not in _WEBHOOK_INFLIGHT), None)
+            if not cfg or eid is None:
+                return sent
+            rec = data[eid]
+            _WEBHOOK_INFLIGHT.add(eid)
         try:
-            fn = _WEBHOOK_POST or _webhook_http_post
-            fn(url, secret, payload)
-            _herd_log(f"webhook: posted {payload.get('session')} {payload.get('previous_status') or '-'} -> {payload.get('new_status')}")
-            return
-        except Exception as e:
-            _herd_log(f"webhook: post failed ({type(e).__name__}) attempt {attempt + 1}")
-    _herd_log(f"webhook: dropped {payload.get('session')} {payload.get('new_status')}")
+            ok = _webhook_deliver(cfg["url"], cfg.get("secret"), rec.get("payload") or {})
+        finally:
+            with _WEBHOOK_OUTBOX_LOCK:
+                _WEBHOOK_INFLIGHT.discard(eid)
+        if not ok:
+            return sent
+        with _WEBHOOK_OUTBOX_LOCK:
+            data = _webhook_outbox_read()
+            if eid in data:
+                data.pop(eid, None)
+                _webhook_outbox_write(data)
+        sent += 1
+
+def _webhook_drainer():
+    delay = _webhook_retry_s()
+    while True:
+        sent = _webhook_drain_all()
+        pending = bool(_webhook_outbox_read())
+        if sent:
+            delay = _webhook_retry_s()
+        if not pending:
+            _WEBHOOK_KICK.wait()
+            _WEBHOOK_KICK.clear()
+            delay = _webhook_retry_s()
+            continue
+        if _WEBHOOK_KICK.wait(delay):
+            _WEBHOOK_KICK.clear()
+        delay = min(max(delay * 2, _webhook_retry_s()), 30.0)
+
+def _webhook_ensure_drainer():
+    """Start the outbox drainer once. Safe to call on manager start so a pending event survives restart."""
+    global _WEBHOOK_DRAINER
+    import threading
+    with _WEBHOOK_OUTBOX_LOCK:
+        start = not _WEBHOOK_DRAINER
+        if start: _WEBHOOK_DRAINER = True
+    if start: threading.Thread(target=_webhook_drainer, daemon=True).start()
+    _WEBHOOK_KICK.set()
+
+def _webhook_enqueue(payload, kick=True):
+    """Persist one event, then ask the drainer to send it. No config: do not queue."""
+    if not _webhook_config() or not payload.get("event_id"):
+        return False
+    with _WEBHOOK_OUTBOX_LOCK:
+        data = _webhook_outbox_read()
+        data[payload["event_id"]] = {"payload": payload}
+        _webhook_outbox_write(data)
+    if kick:
+        _webhook_ensure_drainer()
+    return True
+
+def _webhook_flush(eid):
+    """Send or wait until eid is acknowledged. Returns False if the POST failed and it is still queued."""
+    deadline = time.time() + 2.0
+    while time.time() < deadline:
+        _webhook_drain_all()
+        with _WEBHOOK_OUTBOX_LOCK:
+            queued = eid in _webhook_outbox_read()
+            inflight = eid in _WEBHOOK_INFLIGHT
+        if not queued and not inflight:
+            return True
+        if queued and not inflight:
+            return False
+        time.sleep(0.01)
+    return False
 
 class WebhookNotifier:
     """Background POST on agent-status transitions (working, done, blocked, and working->idle).
@@ -1633,6 +1740,7 @@ class WebhookNotifier:
             seq_s = "working"
         ts = time.time() if event_t is None else event_t
         payload = {
+            "event_id": uuid.uuid4().hex,
             "host": _webhook_hostname(),
             "session": name,
             "pane_id": row.get("pane") or "",
@@ -1643,15 +1751,14 @@ class WebhookNotifier:
             "sequence": seq_s,
             "timestamp": time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime(ts)) + time.strftime("%z", time.localtime(ts)),
         }
-        url, secret = cfg_["url"], cfg_["secret"]
         if self._finish_idle(old, new): self._posted_turn[name] = "idle-from-working"
         elif new in ("done", "blocked"): self._posted_turn[name] = key
         elif new == "working": self._posted_turn[name] = "working"
-        import threading
         if _WEBHOOK_POST:
-            _webhook_deliver(url, secret, payload)
+            if _webhook_enqueue(payload, kick=False):
+                _webhook_flush(payload["event_id"])
         else:
-            threading.Thread(target=_webhook_deliver, args=(url, secret, payload), daemon=True).start()
+            _webhook_enqueue(payload)
 
 class Wake:
     """Self-pipe (0.6.21): background threads (herdr events, kqueue file watch, scrim app activation) write one
@@ -2462,7 +2569,7 @@ def manager():
             if body.endswith("~"): return CSI_MAP.get(body.split(";")[0])
             return CSI_MAP.get(body[-1:])                               # A/B/C/D/H/F (modifiers ignored)
         bc = {"focus": False, "echo": "", "n": 0}
-        _herd_log(f"manager start pid={os.getpid()} version=0.6.43 (herd manager --window opens on the display under the mouse, exact AX placement via herd-place, H show re-snaps every herd window, display changes re-lay out; K offers to remove a clean linked worktree, short prompts; paste = text for the selected session, never commands: bracketed paste + 10 ms burst fallback; K/O/Q/A single press only; wheel_select={cfg('wheel_select')}; cwd poll every {cfg('cwd_refresh_s')}s + attach-verified window adoption; rows sorted: sort_sessions={cfg('sort_sessions')}; R: inline rename field, prefill selected; dock: regular frontmost-app windows only, dock.log; focus guard + selection follows session; event-woken loop, select=zoom only, dblclick/N/O/Z focus, overlays on the herd Space only, blocked=orange busy=teal selected=white; optional ~/.config/herd/webhook.json agent-status POSTs)")
+        _herd_log(f"manager start pid={os.getpid()} version=0.6.44 (herd manager --window opens on the display under the mouse, exact AX placement via herd-place, H show re-snaps every herd window, display changes re-lay out; K offers to remove a clean linked worktree, short prompts; paste = text for the selected session, never commands: bracketed paste + 10 ms burst fallback; K/O/Q/A single press only; wheel_select={cfg('wheel_select')}; cwd poll every {cfg('cwd_refresh_s')}s + attach-verified window adoption; rows sorted: sort_sessions={cfg('sort_sessions')}; R: inline rename field, prefill selected; dock: regular frontmost-app windows only, dock.log; focus guard + selection follows session; event-woken loop, select=zoom only, dblclick/N/O/Z focus, overlays on the herd Space only, blocked=orange busy=teal selected=white; optional ~/.config/herd/webhook.json agent-status POSTs)")
         _herd_log(f"colours: blocked row={BLOCKED_256} outline={cfg('blocked_outline_rgb')!r}; busy row={WORKING_256} outline={cfg('working_outline_rgb')!r}; selection outline={cfg('outline_rgb')!r}")
         att_on = {}                                                    # session -> latched attention key
         hev = HerdrEvents(); last_rl = [time.time()]; att_seq = [0]
@@ -2474,6 +2581,7 @@ def manager():
         _herd_log(f"loop: select on stdin+wake pipe; file watch {'kqueue' if fw.ok else 'unavailable (stat fallback)'}")
         chime_st = {"epoch": -1, "quiet": 0.0, "blk": set(), "t": 0.0}   # blocked-chime state (see attention block)
         webhook = WebhookNotifier()
+        _webhook_ensure_drainer()                                          # deliver anything still in the outbox after a reload
         zs = {"name": None, "since": 0.0, "done": True}; lclick = {"idx": None, "t": 0.0}               # auto-zoom-on-select state
         nz = {"name": None, "t": 0.0, "seen": 0.0, "why": "new"}                     # N: select + zoom the new session's window
         hidden = [False]                                               # H: session windows hidden

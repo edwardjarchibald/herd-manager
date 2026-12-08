@@ -30,6 +30,10 @@ class WebhookServerTests(unittest.TestCase):
 
     def setUp(self):
         self.mod.STATE.recent.clear()
+        self._state = tempfile.NamedTemporaryFile(suffix=".json", delete=False)
+        self._state.close()
+        os.environ["HERD_WEBHOOK_STATE"] = self._state.name
+        self.mod._delivery_write({})
         self.tmp = tempfile.NamedTemporaryFile("w", suffix=".json", delete=False)
         json.dump({
             "listen": "127.0.0.1:0",
@@ -59,7 +63,12 @@ class WebhookServerTests(unittest.TestCase):
         self.mod.SERVER_CFG = self._old_cfg
         os.environ.pop("HERD_WEBHOOK_LISTEN", None)
         os.environ.pop("HERD_WEBHOOK_SECRET", None)
+        os.environ.pop("HERD_WEBHOOK_STATE", None)
         os.unlink(self.tmp.name)
+        try:
+            os.unlink(self._state.name)
+        except OSError:
+            pass
 
     def _post(self, path, body, secret="test-secret"):
         data = json.dumps(body).encode()
@@ -105,6 +114,12 @@ class ForwardTests(unittest.TestCase):
 
     def setUp(self):
         self.mod.STATE.recent.clear()
+        self.mod._NOTIFY_HOOK = None
+        self._state = tempfile.NamedTemporaryFile(suffix=".json", delete=False)
+        self._state.close()
+        os.environ["HERD_WEBHOOK_STATE"] = self._state.name
+        os.environ["HERD_WEBHOOK_FORWARD_RETRY_S"] = "0.05"
+        self.mod._delivery_write({})
         self.received = []
         self.stub_status = 200
         outer = self
@@ -113,7 +128,7 @@ class ForwardTests(unittest.TestCase):
             def do_POST(self):
                 n = int(self.headers.get("Content-Length") or 0)
                 body = json.loads(self.rfile.read(n).decode())
-                outer.received.append((self.headers.get("Authorization"), body))
+                outer.received.append((self.headers.get("Authorization"), body, outer.stub_status))
                 self.send_response(outer.stub_status)
                 self.end_headers()
 
@@ -135,6 +150,13 @@ class ForwardTests(unittest.TestCase):
             self.httpd.shutdown()
         self.stub.shutdown()
         self.mod.SERVER_CFG = self._old_cfg
+        self.mod._NOTIFY_HOOK = None
+        os.environ.pop("HERD_WEBHOOK_STATE", None)
+        os.environ.pop("HERD_WEBHOOK_FORWARD_RETRY_S", None)
+        try:
+            os.unlink(self._state.name)
+        except OSError:
+            pass
         os.environ.pop("HERD_WEBHOOK_SERVER_LOG", None)
         os.environ.pop("HERD_WEBHOOK_LISTEN", None)
         os.environ.pop("HERD_WEBHOOK_SECRET", None)
@@ -178,6 +200,14 @@ class ForwardTests(unittest.TestCase):
             time.sleep(0.05)
         return False
 
+    def _wait_status(self, status, timeout=3.0):
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            if any(item[2] == status for item in self.received):
+                return True
+            time.sleep(0.05)
+        return False
+
     def _forward_url(self):
         return f"http://127.0.0.1:{self.stub_port}/hook"
 
@@ -190,7 +220,7 @@ class ForwardTests(unittest.TestCase):
         self.assertTrue(self._wait(1))
         time.sleep(0.6)
         self.assertEqual(len(self.received), 1)
-        auth, got = self.received[0]
+        auth, got, _status = self.received[0]
         self.assertEqual(auth, "Bearer forward-secret")
         self.assertEqual(got["session"], "ee-1")
         self.assertEqual(got["new_status"], "done")
@@ -253,8 +283,65 @@ class ForwardTests(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertTrue(body["ok"])
         self.assertTrue(self._wait(2, timeout=2.5))
-        self.assertEqual(len(self.received), 2)
-        self.assertIn("forward: dropped ee-6 done", open(self.log.name).read())
+        self.stub_status = 200
+        self.assertTrue(self._wait_status(200))
+        time.sleep(0.3)
+        self.assertEqual(sum(1 for item in self.received if item[2] == 200), 1)
+
+    def test_duplicate_delivery_notifies_and_forwards_once(self):
+        notes = []
+        self.mod._NOTIFY_HOOK = lambda payload: notes.append(payload["event_id"])
+        self._serve({
+            "forward_url": self._forward_url(),
+            "forward_secret": "forward-secret",
+            "notify": True,
+            "notify_on": ["done", "blocked"],
+        })
+        payload = {
+            "event_id": "same-event",
+            "session": "ee-7",
+            "previous_status": "working",
+            "new_status": "done",
+        }
+        status, _body = self._post(payload)
+        self.assertEqual(status, 200)
+        status, _body = self._post(payload)
+        self.assertEqual(status, 200)
+        self.assertTrue(self._wait(1))
+        time.sleep(0.35)
+        self.assertEqual(len(self.received), 1)
+        self.assertEqual(self.received[0][1]["event_id"], "same-event")
+        self.assertEqual(notes, ["same-event"])
+
+    def test_restart_resumes_pending_forward_without_second_notification(self):
+        notes = []
+        self.mod._NOTIFY_HOOK = lambda payload: notes.append(payload["event_id"])
+        self._serve({
+            "forward_url": self._forward_url(),
+            "forward_secret": "forward-secret",
+            "notify": True,
+            "notify_on": ["done", "blocked"],
+        })
+        payload = {
+            "event_id": "left-behind",
+            "session": "ee-8",
+            "previous_status": "working",
+            "new_status": "blocked",
+        }
+        self.mod._delivery_write({
+            payload["event_id"]: {
+                "payload": payload,
+                "notified": True,
+                "needs_forward": True,
+                "forwarded": False,
+            }
+        })
+        self.mod._delivery_resume()
+        self.assertTrue(self._wait(1))
+        time.sleep(0.35)
+        self.assertEqual(len(self.received), 1)
+        self.assertEqual(self.received[0][1]["event_id"], "left-behind")
+        self.assertEqual(notes, [])
 
 
 if __name__ == "__main__":

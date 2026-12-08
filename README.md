@@ -116,7 +116,7 @@ herd-webhook-server probe
 - **GET** `/health` — liveness.
 - **GET** `/events/recent.json` — last events (requires the same Bearer token).
 - Event log: `~/.cache/herd/webhook-events.jsonl`.
-- Optional forward: after a local accept, **done**, **blocked**, and a **working → idle** finish are POSTed again to `forward_url` in `~/.config/herd/webhook-server.json`, with `Authorization: Bearer <forward_secret>`. The idle finish is forwarded with `previous_status` `working` and `new_status` `idle`. **done → idle** is not forwarded. **working** is logged and not forwarded. If `forward_url` or `forward_secret` is missing, empty, or the secret is still `REPLACE_WITH_ROUTINE_SECRET`, nothing is forwarded. A failed forward is logged (never the secret or the Authorization header), retried once, then dropped. The manager's POST still succeeds. Restart `herd-webhook-server` after changing these fields; the herd manager does not need a restart for that.
+- Optional forward: after a local accept, **done**, **blocked**, and a **working → idle** finish are POSTed again to `forward_url` in `~/.config/herd/webhook-server.json`, with `Authorization: Bearer <forward_secret>`. The idle finish is forwarded with `previous_status` `working` and `new_status` `idle`. **done → idle** is not forwarded. **working** is logged and not forwarded. If `forward_url` or `forward_secret` is missing, empty, or the secret is still `REPLACE_WITH_ROUTINE_SECRET`, nothing is forwarded and nothing is queued for later. A failed forward is logged (never the secret or the Authorization header) and retried until the forward URL acknowledges it. The pending forward is stored in `~/.cache/herd/webhook-delivery.json` and survives a webhook-server restart. The manager's POST still succeeds once the event is stored. A second POST of the same `event_id` is acknowledged and does not notify or forward again.
 
 Server config: `~/.config/herd/webhook-server.json` (example in `config/webhook-server.example.json`).
 Manager client config: `~/.config/herd/webhook.json` (written by `install` if missing).
@@ -145,9 +145,8 @@ To use your own endpoint instead, create `~/.config/herd/webhook.json` **outside
   snapshots (pane changes, cwd refresh, and the like) compare against the last observed status so a
   change is still posted even if a status event was discarded; herdr reconnect uses the same diff.
   Local `done:L*` / `blocked:L*` keys refining to a real `state_change_seq` do not double-post.
-- POSTs run on a background thread with a short timeout; failures are logged to `~/.cache/herd/focus.log`
-  and dropped after one brief retry. They never block drawing or crash the manager.
-- JSON body fields: `host`, `session`, `pane_id`, `workspace_id`, `agent_kind`, `previous_status`,
+- POSTs run on a background thread with a short timeout and are kept in `~/.cache/herd/webhook-outbox.json` until the server acknowledges them, so a manager reload or restart does not lose a waiting event. Failures are logged to `~/.cache/herd/focus.log` and retried. They never block drawing or crash the manager. Each event includes `event_id`. A missing, empty, or unreadable webhook config queues nothing.
+- JSON body fields: `event_id`, `host`, `session`, `pane_id`, `workspace_id`, `agent_kind`, `previous_status`,
   `new_status`, `sequence`, `timestamp`. Only sessions the manager already tracks; plain shells with no
   agent are skipped.
 
