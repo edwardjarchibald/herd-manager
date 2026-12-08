@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.6.42 - 2026-12-08
+
+### Added
+- `herd-webhook-server` forwards `done` and `blocked` events to an optional `forward_url` with `Authorization: Bearer <forward_secret>` from `~/.config/herd/webhook-server.json`. `working` stays local. A missing URL, an empty secret, or the placeholder `REPLACE_WITH_ROUTINE_SECRET` is a quiet no-op. A failed forward is logged without the secret, retried once, then dropped. The manager still gets success if the local ingest succeeded. The server reads forward settings at start, so a change needs a restart of the webhook server only.
+
+## 0.6.41 - 2026-12-08
+
+### Added
+- `bin/herd-webhook-server`: stdlib HTTP receiver for manager agent-status POSTs (`/hooks/herd`, `/health`, `/events/recent.json`), JSONL log, optional macOS notifications, LaunchAgent via `herd-webhook-server install`. Example config `config/webhook-server.example.json`; `install.sh` symlinks the server binary. Tests in `tests/test_webhook_server.py`.
+
+## 0.6.40 - 2026-12-08
+
+### Added
+- Optional agent-status webhook: when `~/.config/herd/webhook.json` exists with a `url` (and optional `secret`), the manager POSTs JSON on live transitions into `working`, `done`, or `blocked` on a background thread. The first snapshot after manager start is a quiet baseline only (`_bootstrapped` per process, not every `last==0` refresh); later structural snapshots diff against the last observed status so changes are not lost when `pane.agent_status_changed` events are discarded ahead of `sessions()`. Local done/blocked keys (`done:L*`) refining to herdr `state_change_seq` do not double-post; a new numeric sequence on the same status is a new event. Missing or invalid config is a silent no-op. Test hooks `HERD_WEBHOOK_CONFIG`, `HERD_TEST_LOG`; `tests/test_webhook.py`.
+
 ## 0.6.39 - 2026-12-06
 
 ### Fixed

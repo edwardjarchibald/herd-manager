@@ -1,0 +1,418 @@
+#!/usr/bin/env python3
+"""herd-webhook-server: HTTP receiver for herd manager agent-status webhooks (stdlib only).
+
+  herd-webhook-server              run in the foreground
+  herd-webhook-server install      LaunchAgent + ~/.config/herd webhook client/server configs
+  herd-webhook-server uninstall    unload LaunchAgent
+  herd-webhook-server status       launchd + recent event count
+  herd-webhook-server probe        GET /health (optional --url)
+
+Config: ~/.config/herd/webhook-server.json (see config/webhook-server.example.json in the repo).
+Client (herd manager): ~/.config/herd/webhook.json with the same secret and url pointing here.
+"""
+import argparse
+import collections
+import json
+import os
+import secrets
+import sys
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import urlparse
+
+ROOT = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
+SERVER_CFG = os.path.expanduser("~/.config/herd/webhook-server.json")
+CLIENT_CFG = os.path.expanduser("~/.config/herd/webhook.json")
+LAUNCH_LABEL = "com.herd.webhook-server"
+LOG_DIR = os.path.expanduser("~/.cache/herd")
+DEFAULTS = {
+    "listen": "127.0.0.1:18765",
+    "path": "/hooks/herd",
+    "secret": "",
+    "notify": True,
+    "notify_on": ["done", "blocked"],
+    "log_file": os.path.join(LOG_DIR, "webhook-events.jsonl"),
+    "max_recent": 500,
+    "forward_url": "",
+    "forward_secret": "",
+}
+FORWARD_STATUSES = frozenset({"done", "blocked"})
+FORWARD_PLACEHOLDER_SECRET = "REPLACE_WITH_ROUTINE_SECRET"
+
+class _State:
+    recent = collections.deque(maxlen=DEFAULTS["max_recent"])
+    lock = __import__("threading").Lock()
+    cfg = dict(DEFAULTS)
+
+STATE = _State()
+
+
+def _load_cfg():
+    cfg = dict(DEFAULTS)
+    try:
+        file_cfg = json.load(open(SERVER_CFG))
+        keep = set(DEFAULTS) | {"forward_url", "forward_secret", "secret", "listen", "path"}
+        cfg.update({k: file_cfg[k] for k in file_cfg if k in keep})
+    except OSError:
+        pass
+    except (json.JSONDecodeError, TypeError) as e:
+        sys.exit(f"herd-webhook-server: invalid {SERVER_CFG}: {e}")
+    if os.environ.get("HERD_WEBHOOK_LISTEN"):
+        cfg["listen"] = os.environ["HERD_WEBHOOK_LISTEN"]
+    if os.environ.get("HERD_WEBHOOK_SECRET"):
+        cfg["secret"] = os.environ["HERD_WEBHOOK_SECRET"]
+    STATE.recent = collections.deque(STATE.recent, maxlen=int(cfg.get("max_recent") or DEFAULTS["max_recent"]))
+    STATE.cfg = cfg
+    return cfg
+
+
+def _parse_listen(addr):
+    if ":" in addr:
+        host, port = addr.rsplit(":", 1)
+        return host, int(port)
+    return addr, 18765
+
+
+def _auth_ok(headers, secret):
+    if not secret:
+        return True
+    auth = headers.get("Authorization") or ""
+    if not auth.startswith("Bearer "):
+        return False
+    got = auth[7:].strip()
+    return secrets.compare_digest(got, secret)
+
+
+def _append_log(path, rec):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "a", encoding="utf-8") as f:
+        f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+
+
+def _notify_mac(payload, cfg):
+    if not cfg.get("notify") or sys.platform != "darwin":
+        return
+    on = set(cfg.get("notify_on") or ["done", "blocked"])
+    st = payload.get("new_status") or ""
+    if st not in on:
+        return
+    session = payload.get("session") or "?"
+    prev = payload.get("previous_status") or ""
+    title = "Herd: needs attention" if st == "blocked" else "Herd: agent done"
+    body = f"{session}: {prev or '-'} → {st}"
+    if payload.get("agent_kind"):
+        body = f"[{payload['agent_kind']}] " + body
+    script = f'display notification {json.dumps(body)} with title {json.dumps(title)}'
+    try:
+        __import__("subprocess").run(["osascript", "-e", script], capture_output=True, timeout=5)
+    except (OSError, __import__("subprocess").SubprocessError):
+        pass
+
+
+def _ingest(body, cfg):
+    try:
+        payload = json.loads(body.decode("utf-8") if isinstance(body, bytes) else body)
+    except (json.JSONDecodeError, UnicodeError):
+        return None, "invalid JSON"
+    if not isinstance(payload, dict):
+        return None, "JSON object required"
+    rec = {"received_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "payload": payload}
+    with STATE.lock:
+        STATE.recent.append(rec)
+    log_file = os.path.expanduser(cfg.get("log_file") or DEFAULTS["log_file"])
+    try:
+        _append_log(log_file, rec)
+    except OSError:
+        pass
+    _notify_mac(payload, cfg)
+    _maybe_forward(payload, cfg)
+    return payload, None
+
+
+def _server_log(line):
+    path = os.environ.get("HERD_WEBHOOK_SERVER_LOG") or os.path.join(LOG_DIR, "webhook-server.log")
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "a", encoding="utf-8") as f:
+            f.write(time.strftime("%H:%M:%S ") + line + "\n")
+    except OSError:
+        pass
+
+
+def _forward_target(cfg):
+    url = (cfg.get("forward_url") or "").strip()
+    secret = (cfg.get("forward_secret") or "").strip()
+    if not url or not secret or secret == FORWARD_PLACEHOLDER_SECRET:
+        return None
+    return url, secret
+
+
+def _forward_once(url, secret, payload, timeout=4.0):
+    import urllib.request
+    body = json.dumps(payload).encode("utf-8")
+    req = urllib.request.Request(
+        url, data=body, method="POST",
+        headers={"Content-Type": "application/json", "Authorization": "Bearer " + secret},
+    )
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        resp.read()
+
+
+def _forward_deliver(url, secret, payload):
+    session = payload.get("session") or "?"
+    status = payload.get("new_status") or "?"
+    for attempt, wait in enumerate((0.0, 0.4)):
+        if wait:
+            time.sleep(wait)
+        try:
+            _forward_once(url, secret, payload)
+            _server_log(f"forward: posted {session} {status}")
+            return
+        except Exception as e:
+            _server_log(f"forward: failed ({type(e).__name__}) attempt {attempt + 1} {session} {status}")
+    _server_log(f"forward: dropped {session} {status}")
+
+
+def _maybe_forward(payload, cfg):
+    try:
+        if (payload.get("new_status") or "") not in FORWARD_STATUSES:
+            return
+        target = _forward_target(cfg)
+        if not target:
+            return
+        url, secret = target
+        import threading
+        threading.Thread(target=_forward_deliver, args=(url, secret, dict(payload)), daemon=True).start()
+    except Exception as e:
+        _server_log(f"forward: skipped ({type(e).__name__})")
+
+
+class Handler(BaseHTTPRequestHandler):
+    server_version = "herd-webhook-server/0.1"
+
+    def log_message(self, fmt, *args):
+        line = "%s - %s" % (self.address_string(), fmt % args)
+        try:
+            with open(os.path.join(LOG_DIR, "webhook-server.log"), "a", encoding="utf-8") as f:
+                f.write(time.strftime("%H:%M:%S ") + line + "\n")
+        except OSError:
+            pass
+
+    def _cfg(self):
+        return self.server.herd_cfg
+
+    def _send_json(self, code, obj):
+        body = json.dumps(obj).encode("utf-8")
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_GET(self):
+        path = urlparse(self.path).path
+        if path in ("/health", "/healthz"):
+            self._send_json(200, {"ok": True, "service": "herd-webhook-server"})
+            return
+        if path == "/events/recent.json":
+            if not _auth_ok(self.headers, self._cfg().get("secret") or ""):
+                self._send_json(401, {"error": "unauthorized"})
+                return
+            with STATE.lock:
+                events = list(STATE.recent)
+            self._send_json(200, {"events": events})
+            return
+        self._send_json(404, {"error": "not found"})
+
+    def do_POST(self):
+        cfg = self._cfg()
+        hook = cfg.get("path") or DEFAULTS["path"]
+        path = urlparse(self.path).path
+        if path not in (hook, "/"):
+            self._send_json(404, {"error": "not found"})
+            return
+        if not _auth_ok(self.headers, cfg.get("secret") or ""):
+            self._send_json(401, {"error": "unauthorized"})
+            return
+        n = int(self.headers.get("Content-Length") or "0")
+        if n > 1_000_000:
+            self._send_json(413, {"error": "too large"})
+            return
+        body = self.rfile.read(n)
+        payload, err = _ingest(body, cfg)
+        if err:
+            self._send_json(400, {"error": err})
+            return
+        self._send_json(200, {"ok": True, "session": payload.get("session"), "new_status": payload.get("new_status")})
+
+
+def run_server(foreground=True):
+    cfg = _load_cfg()
+    host, port = _parse_listen(cfg["listen"])
+    if not cfg.get("secret") and foreground:
+        print(f"herd-webhook-server: warning: no secret in {SERVER_CFG}", file=sys.stderr)
+    httpd = ThreadingHTTPServer((host, port), Handler)
+    httpd.herd_cfg = cfg
+    print(f"herd-webhook-server: listening http://{host}:{port}{cfg.get('path', DEFAULTS['path'])}")
+    try:
+        httpd.serve_forever()
+    except KeyboardInterrupt:
+        print("\nherd-webhook-server: stopped")
+
+
+def _repo_bin():
+    return os.path.join(ROOT, "bin", "herd-webhook-server")
+
+
+def _plist_path():
+    return os.path.expanduser(f"~/Library/LaunchAgents/{LAUNCH_LABEL}.plist")
+
+
+def _ensure_secret(existing=""):
+    return existing.strip() or secrets.token_urlsafe(32)
+
+
+def install():
+    os.makedirs(os.path.dirname(SERVER_CFG), exist_ok=True)
+    secret = ""
+    try:
+        secret = json.load(open(SERVER_CFG)).get("secret") or ""
+    except (OSError, json.JSONDecodeError, TypeError):
+        pass
+    secret = _ensure_secret(secret)
+    server_cfg = dict(DEFAULTS)
+    server_cfg["secret"] = secret
+    if not os.path.exists(SERVER_CFG):
+        json.dump(server_cfg, open(SERVER_CFG, "w"), indent=2)
+        os.chmod(SERVER_CFG, 0o600)
+        print(f"wrote {SERVER_CFG}")
+    else:
+        cur = json.load(open(SERVER_CFG))
+        if not (cur.get("secret") or "").strip():
+            cur["secret"] = secret
+            json.dump(cur, open(SERVER_CFG, "w"), indent=2)
+            os.chmod(SERVER_CFG, 0o600)
+        secret = cur.get("secret") or secret
+        print(f"using existing {SERVER_CFG}")
+
+    host, port = _parse_listen(json.load(open(SERVER_CFG)).get("listen", DEFAULTS["listen"]))
+    path = json.load(open(SERVER_CFG)).get("path", DEFAULTS["path"])
+    url = f"http://{host}:{port}{path}"
+    if host == "127.0.0.1":
+        url = f"http://127.0.0.1:{port}{path}"
+
+    client = {"url": url, "secret": secret}
+    if not os.path.exists(CLIENT_CFG):
+        json.dump(client, open(CLIENT_CFG, "w"), indent=2)
+        os.chmod(CLIENT_CFG, 0o600)
+        print(f"wrote {CLIENT_CFG}")
+    else:
+        print(f"left existing {CLIENT_CFG} (merge url/secret manually if needed)")
+
+    bindir = os.path.expanduser(os.environ.get("HERD_BIN_DIR", "~/.local/bin"))
+    os.makedirs(bindir, exist_ok=True)
+    link = os.path.join(bindir, "herd-webhook-server")
+    if not os.path.lexists(link):
+        os.symlink(_repo_bin(), link)
+        print(f"linked {link}")
+
+    me = _repo_bin()
+    log_out = os.path.join(LOG_DIR, "webhook-server.stdout.log")
+    log_err = os.path.join(LOG_DIR, "webhook-server.stderr.log")
+    plist = f"""<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>{LAUNCH_LABEL}</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>{sys.executable}</string>
+    <string>{me}</string>
+    <string>run</string>
+  </array>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <true/>
+  <key>StandardOutPath</key>
+  <string>{log_out}</string>
+  <key>StandardErrorPath</key>
+  <string>{log_err}</string>
+</dict>
+</plist>
+"""
+    os.makedirs(os.path.dirname(_plist_path()), exist_ok=True)
+    open(_plist_path(), "w").write(plist)
+    print(f"wrote {_plist_path()}")
+    import subprocess
+    uid = os.getuid()
+    plist_path = _plist_path()
+    subprocess.run(["launchctl", "bootout", f"gui/{uid}", plist_path], capture_output=True)
+    subprocess.run(["launchctl", "bootstrap", f"gui/{uid}", plist_path], check=True)
+    print("herd-webhook-server: loaded LaunchAgent")
+    print(f"Manager webhook URL: {url}")
+    print("Restart herd manager when it is on a build that sends webhooks (0.6.40+).")
+
+
+def uninstall():
+    plist = _plist_path()
+    os.system(f"launchctl bootout gui/$(id -u) {plist} 2>/dev/null")
+    try:
+        os.remove(plist)
+        print(f"removed {plist}")
+    except OSError:
+        pass
+
+
+def status():
+    plist = _plist_path()
+    code = os.system(f"launchctl print gui/$(id -u)/{LAUNCH_LABEL} >/dev/null 2>&1")
+    print("launchd:", "loaded" if code == 0 else "not loaded")
+    with STATE.lock:
+        n = len(STATE.recent)
+    print(f"in-memory events (this process only): {n}")
+    cfg = _load_cfg()
+    host, port = _parse_listen(cfg["listen"])
+    print(f"config listen: {host}:{port}{cfg.get('path', DEFAULTS['path'])}")
+    if os.path.exists(CLIENT_CFG):
+        try:
+            c = json.load(open(CLIENT_CFG))
+            print(f"client url: {c.get('url', '(none)')}")
+        except (json.JSONDecodeError, TypeError):
+            pass
+
+
+def probe(url=None):
+    cfg = _load_cfg()
+    if not url:
+        host, port = _parse_listen(cfg["listen"])
+        url = f"http://{host}:{port}/health"
+    import urllib.request
+    req = urllib.request.Request(url)
+    try:
+        with urllib.request.urlopen(req, timeout=3) as resp:
+            print(resp.read().decode())
+    except Exception as e:
+        sys.exit(f"probe failed: {e}")
+
+
+def main():
+    ap = argparse.ArgumentParser(prog="herd-webhook-server")
+    ap.add_argument("cmd", nargs="?", default="run", choices=("run", "install", "uninstall", "status", "probe"))
+    ap.add_argument("--url", help="probe URL (default /health on configured listen)")
+    args = ap.parse_args()
+    if args.cmd == "run":
+        run_server()
+    elif args.cmd == "install":
+        install()
+    elif args.cmd == "uninstall":
+        uninstall()
+    elif args.cmd == "status":
+        status()
+    elif args.cmd == "probe":
+        probe(args.url)
+
+
+if __name__ == "__main__":
+    main()

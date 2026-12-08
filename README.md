@@ -90,6 +90,67 @@ largest font (Monaco, up to 16) that fits all of them plus the divider and broad
 - State is kept in `~/.config/herd/dock.json` and the area in `~/.config/herd/dock-area.json` (written by `herd tile`).
 - Only windows of regular apps (not Terminal) dragged while their app is frontmost count. Every dock/undock attempt is logged to `~/.cache/herd/dock.log`.
 
+### Webhook notifications (optional)
+
+When a session agent enters **working**, **done**, or **blocked**, the manager can POST JSON to a
+webhook URL (for Elephant Dev, scripts, or the bundled receiver below).
+
+#### Bundled receiver (`herd-webhook-server`)
+
+This repo includes a small stdlib HTTP server that stores events, logs JSONL, and (on macOS) shows a
+notification for **done** / **blocked**.
+
+One-time setup on a Mac:
+
+```sh
+cd /path/to/herd-manager
+./install.sh                    # symlinks herd + herd-webhook-server into ~/.local/bin
+herd-webhook-server install     # secret, ~/.config/herd/webhook.json + webhook-server.json, LaunchAgent
+herd-webhook-server status
+herd-webhook-server probe
+```
+
+- **POST** `http://127.0.0.1:18765/hooks/herd` with the manager JSON body; `Authorization: Bearer <secret>`.
+- **GET** `/health` — liveness.
+- **GET** `/events/recent.json` — last events (requires the same Bearer token).
+- Event log: `~/.cache/herd/webhook-events.jsonl`.
+- Optional forward: after a local accept, **done** and **blocked** are POSTed again to `forward_url` in `~/.config/herd/webhook-server.json`, with `Authorization: Bearer <forward_secret>`. That secret is separate from the localhost secret the manager uses. **working** is logged and not forwarded. If `forward_url` or `forward_secret` is missing, empty, or the secret is still `REPLACE_WITH_ROUTINE_SECRET`, nothing is forwarded. A failed forward is logged (never the secret or the Authorization header), retried once, then dropped. The manager's POST still succeeds. Restart `herd-webhook-server` after changing these fields; the herd manager does not need a restart for that.
+
+Server config: `~/.config/herd/webhook-server.json` (example in `config/webhook-server.example.json`).
+Manager client config: `~/.config/herd/webhook.json` (written by `install` if missing).
+
+On **pachyderm** (or another host): copy the repo, run `herd-webhook-server install`, set
+`listen` to `0.0.0.0:18765` (or a Tailscale IP) in `webhook-server.json`, open the port if needed, and
+point **frog**'s `webhook.json` at `http://pachyderm.local:18765/hooks/herd` with the same secret. Keep
+secrets only under `~/.config/herd/`, never in git.
+
+#### Manager client only
+
+To use your own endpoint instead, create `~/.config/herd/webhook.json` **outside the repo**:
+
+```json
+{
+  "url": "https://example.com/herd-status",
+  "secret": "your-bearer-token"
+}
+```
+
+- `url` is required. `secret` is optional; when set, herd sends `Authorization: Bearer <secret>`.
+- If the file is missing, empty, or unreadable, the notifier does nothing (no error, no log spam).
+- The herd manager posts **only on live transitions** into `working`, `done`, or `blocked`, using the
+  same herdr `state_change_seq` / attention key as the manager UI so repeats of the same status are not
+  sent twice. Only the **first snapshot after manager start** is a quiet baseline. Later structural
+  snapshots (pane changes, cwd refresh, and the like) compare against the last observed status so a
+  change is still posted even if a status event was discarded; herdr reconnect uses the same diff.
+  Local `done:L*` / `blocked:L*` keys refining to a real `state_change_seq` do not double-post.
+- POSTs run on a background thread with a short timeout; failures are logged to `~/.cache/herd/focus.log`
+  and dropped after one brief retry. They never block drawing or crash the manager.
+- JSON body fields: `host`, `session`, `pane_id`, `workspace_id`, `agent_kind`, `previous_status`,
+  `new_status`, `sequence`, `timestamp`. Only sessions the manager already tracks; plain shells with no
+  agent are skipped.
+
+Tests can point at a file with `HERD_WEBHOOK_CONFIG` (see test hooks in `bin/herd`).
+
 ### Configuration
 
 `~/.config/herd/config.json` is plain JSON. It lists every key. Since JSON has no comments, the `_doc`
@@ -273,7 +334,7 @@ herdr pane send-keys "$P" ctrl+c                  # send keys
 Issues and pull requests are welcome. `bin/herd` is a single stdlib-only Python file. The manager has
 headless test hooks (`HERD_TEST_SANDBOX` and friends, documented at the top of `bin/herd`) so you can
 drive it in a pty without touching real sessions or windows. Please run `shellcheck` on the scripts
-and `python3 -m py_compile bin/herd` before sending changes.
+`python3 -m py_compile bin/herd`, and `python3 -m unittest discover -s tests -v` before sending changes.
 
 ## License
 

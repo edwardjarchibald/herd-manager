@@ -1,0 +1,11 @@
+{
+  "listen": "127.0.0.1:18765",
+  "path": "/hooks/herd",
+  "secret": "generate-with-install-or-secrets.token_urlsafe",
+  "notify": true,
+  "notify_on": ["done", "blocked"],
+  "log_file": "~/.cache/herd/webhook-events.jsonl",
+  "max_recent": 500,
+  "forward_url": "https://example.invalid/herd-session-events",
+  "forward_secret": "REPLACE_WITH_ROUTINE_SECRET"
+}

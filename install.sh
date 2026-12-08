@@ -18,7 +18,9 @@ if [[ -e "$bindir/herd" && ! -L "$bindir/herd" ]]; then
   echo "backed up existing $bindir/herd"
 fi
 ln -sfn "$here/bin/herd" "$bindir/herd"
+ln -sfn "$here/bin/herd-webhook-server" "$bindir/herd-webhook-server"
 echo "linked $bindir/herd -> $here/bin/herd"
+echo "linked $bindir/herd-webhook-server -> $here/bin/herd-webhook-server"
 case ":$PATH:" in *":$bindir:"*) ;; *) echo "WARNING: $bindir is not on your PATH. Add: export PATH=\"$bindir:\$PATH\"";; esac
 
 "$here/scripts/build-apps.sh"

@@ -32,6 +32,8 @@ Test hooks (environment variables, for headless testing of `herd manager`; unset
   HERD_NO_OUTLINE=1         don't start the window-outline helpers
   HERD_TEST_FRONT=0|1       sandbox: whether the manager counts as the key window (wheel_select)
   HERD_TEST_KILL_CWD=<dir>  sandbox: K treats <dir> as the killed fake session's live cwd (worktree-removal offer)
+  HERD_WEBHOOK_CONFIG=<file>  webhook notifier reads this instead of ~/.config/herd/webhook.json (tests)
+  HERD_TEST_LOG=<file>        manager/herd log path (tests: keep ~/.cache/herd/focus.log untouched)
 """
 import json, os, re, shlex, subprocess, sys, time, fcntl
 
@@ -1455,11 +1457,184 @@ def sessions():
             cmd = prog_label(p)
             if p.get("agent") and p.get("agent_status"): cmd += f" ({p['agent_status']})"
         label = w["label"]
-        rows.append({"name": label, "wsid": w["workspace_id"], "herd": True, "pane": p.get("pane_id"), "prog": prog_label(p) if p else "", "is_agent": bool(p.get("agent")),
+        rows.append({"name": label, "wsid": w["workspace_id"], "herd": True, "pane": p.get("pane_id"), "prog": prog_label(p) if p else "",
+                     "is_agent": bool(p.get("agent")), "agent_kind": p.get("agent") or "",
                      "window": label in recs, "cwd": detail_cwd(p.get("foreground_cwd") or p.get("cwd", "")),
                      "cmd": cmd, "agent": p.get("agent_status", ""),
                      "att": f"{p['agent_status']}:{seq.get(p.get('terminal_id'))}" if p.get("agent") and p.get("agent_status") in ("done", "blocked") else None})
     return rows
+
+WEBHOOK_CFGFILE = os.path.expanduser("~/.config/herd/webhook.json")
+_WEBHOOK_POST = None   # test hook: callable(url, secret, payload) instead of HTTP
+
+def _webhook_config():
+    """Optional webhook target: {url, secret?} or None (missing/empty/unreadable = quiet no-op)."""
+    path = os.environ.get("HERD_WEBHOOK_CONFIG", WEBHOOK_CFGFILE)
+    try:
+        c = json.load(open(path))
+        url = (c.get("url") or "").strip()
+        if not url: return None
+        secret = (c.get("secret") or "").strip() or None
+        return {"url": url, "secret": secret}
+    except OSError:
+        return None
+    except (json.JSONDecodeError, TypeError, AttributeError):
+        return None
+
+def _webhook_hostname():
+    try:
+        import socket
+        return socket.gethostname()
+    except OSError:
+        return ""
+
+def _webhook_http_post(url, secret, payload, timeout=4.0):
+    import urllib.error, urllib.request
+    body = json.dumps(payload).encode("utf-8")
+    headers = {"Content-Type": "application/json"}
+    if secret: headers["Authorization"] = f"Bearer {secret}"
+    req = urllib.request.Request(url, data=body, headers=headers, method="POST")
+    urllib.request.urlopen(req, timeout=timeout).read()
+
+def _webhook_deliver(url, secret, payload):
+    """One POST with a short retry; never raises to the manager loop."""
+    for attempt, wait in enumerate((0.0, 0.4)):
+        if wait: time.sleep(wait)
+        try:
+            fn = _WEBHOOK_POST or _webhook_http_post
+            fn(url, secret, payload)
+            _herd_log(f"webhook: posted {payload.get('session')} {payload.get('previous_status') or '-'} -> {payload.get('new_status')}")
+            return
+        except Exception as e:
+            _herd_log(f"webhook: post failed ({type(e).__name__}) attempt {attempt + 1}")
+    _herd_log(f"webhook: dropped {payload.get('session')} {payload.get('new_status')}")
+
+class WebhookNotifier:
+    """Background POST on agent-status transitions (working, done, blocked).
+
+    Only the first manager snapshot is a quiet baseline. Later structural snapshots and herdr reconnects
+    diff against the last observed status so changes are not lost when pane.agent_status_changed events
+    are discarded ahead of sessions()."""
+    NOTIFY = frozenset({"done", "blocked", "working"})
+
+    def __init__(self):
+        self.epoch = -1
+        self._bootstrapped = False
+        self._observed = {}       # name -> {status, att}
+        self._posted_turn = {}    # name -> dedup key of the last posted done/blocked turn (att or working)
+
+    def after_structural(self, rows, epoch, initial):
+        if not self._bootstrapped:                                        # first snapshot of this process only (initial may repeat when last==0)
+            self._observe_rows(rows)
+            self._bootstrapped = True
+            self.epoch = epoch
+            return
+        for r in rows:
+            if r.get("is_agent"): self._diff_row(r)
+        self._observe_rows(rows)
+        self.epoch = epoch
+
+    def _observe_rows(self, rows):
+        for r in rows:
+            if r.get("is_agent"): self._observe(r)
+
+    def _observe(self, row):
+        self._observed[row["name"]] = {"status": row.get("agent", ""), "att": row.get("att")}
+
+    def _att_key(self, status, seq, att):
+        if status in ("done", "blocked"):
+            if seq is not None: return f"{status}:{seq}"
+            if att: return att
+            return f"{status}:"
+        return status or ""
+
+    def _seq_refines(self, old_att, new_att):
+        """Local L-sequence replaced by herdr state_change_seq for the same done/blocked turn."""
+        if not old_att or not new_att or old_att == new_att: return bool(old_att == new_att)
+        try:
+            o_st, o_seq = old_att.split(":", 1)
+            n_st, n_seq = new_att.split(":", 1)
+        except ValueError:
+            return False
+        return o_st == n_st and o_seq.startswith("L") and not n_seq.startswith("L")
+
+    def _already_posted_turn(self, name, new_att, new_st, old_st):
+        if new_st == "working":
+            return old_st == "working" and self._posted_turn.get(name) == "working"
+        if new_st not in ("done", "blocked"):
+            return True
+        prev = self._posted_turn.get(name)
+        if prev is None:
+            return False
+        if new_att == prev:
+            return True
+        return self._seq_refines(prev, new_att)
+
+    def _diff_row(self, row):
+        prev = self._observed.get(row["name"], {"status": "", "att": None})
+        old_st, old_att = prev["status"], prev.get("att")
+        new_st, new_att = row.get("agent", ""), row.get("att")
+        if new_st not in self.NOTIFY:
+            return
+        if old_st != new_st:
+            self._emit(row, old_st, new_st, None, time.time())
+            return
+        if new_st == "working":
+            return
+        if self._seq_refines(old_att, new_att) or old_att == new_att:
+            return
+        if not self._already_posted_turn(row["name"], new_att, new_st, old_st):
+            self._emit(row, old_st, new_st, None, time.time())
+
+    def on_agent_status(self, row, old, new, seq, event_t):
+        if not row.get("is_agent"): return
+        if new not in self.NOTIFY: return
+        new_att = row.get("att")
+        key = self._att_key(new, seq, new_att)
+        if self._already_posted_turn(row["name"], key, new, old):
+            self._observe(row)
+            return
+        if old == new and new in ("done", "blocked"):
+            prev = self._observed.get(row["name"], {})
+            if self._seq_refines(prev.get("att"), new_att): self._observe(row); return
+        self._emit(row, old, new, seq, event_t)
+        self._observe(row)
+
+    def _emit(self, row, old, new, seq, event_t):
+        name = row["name"]
+        new_att = row.get("att")
+        key = self._att_key(new, seq, new_att)
+        cfg_ = _webhook_config()
+        if not cfg_:
+            if new in ("done", "blocked"): self._posted_turn[name] = key
+            elif new == "working": self._posted_turn[name] = "working"
+            return
+        seq_s = ""
+        if new in ("done", "blocked"):
+            if seq is not None: seq_s = str(seq)
+            elif new_att and ":" in new_att: seq_s = new_att.split(":", 1)[1]
+        elif new == "working":
+            seq_s = "working"
+        ts = time.time() if event_t is None else event_t
+        payload = {
+            "host": _webhook_hostname(),
+            "session": name,
+            "pane_id": row.get("pane") or "",
+            "workspace_id": row.get("wsid") or "",
+            "agent_kind": row.get("agent_kind") or "",
+            "previous_status": old or "",
+            "new_status": new,
+            "sequence": seq_s,
+            "timestamp": time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime(ts)) + time.strftime("%z", time.localtime(ts)),
+        }
+        url, secret = cfg_["url"], cfg_["secret"]
+        if new in ("done", "blocked"): self._posted_turn[name] = key
+        elif new == "working": self._posted_turn[name] = "working"
+        import threading
+        if _WEBHOOK_POST:
+            _webhook_deliver(url, secret, payload)
+        else:
+            threading.Thread(target=_webhook_deliver, args=(url, secret, payload), daemon=True).start()
 
 class Wake:
     """Self-pipe (0.6.21): background threads (herdr events, kqueue file watch, scrim app activation) write one
@@ -2037,11 +2212,10 @@ def _activate_pid(pid, bid=""):
     return False
 
 def _herd_log(line):
-    lp = os.path.expanduser("~/.cache/herd/focus.log")
+    lp = os.environ.get("HERD_TEST_LOG") or os.path.expanduser("~/.cache/herd/focus.log")
     os.makedirs(os.path.dirname(lp), exist_ok=True)
     if os.path.exists(lp) and os.path.getsize(lp) > 200_000: os.replace(lp, lp + ".1")
-    if True:
-        with open(os.path.expanduser("~/.cache/herd/focus.log"), "a") as f: f.write(time.strftime("%H:%M:%S ") + line + "\n")
+    with open(lp, "a") as f: f.write(time.strftime("%H:%M:%S ") + line + "\n")
 
 JXA_REFRONT_ALL = """ObjC.import('AppKit');
 function run(argv){ var a = $.NSRunningApplication.runningApplicationWithProcessIdentifier(parseInt(argv[0]));
@@ -2271,7 +2445,7 @@ def manager():
             if body.endswith("~"): return CSI_MAP.get(body.split(";")[0])
             return CSI_MAP.get(body[-1:])                               # A/B/C/D/H/F (modifiers ignored)
         bc = {"focus": False, "echo": "", "n": 0}
-        _herd_log(f"manager start pid={os.getpid()} version=0.6.39 (herd manager --window opens on the display under the mouse, exact AX placement via herd-place, H show re-snaps every herd window, display changes re-lay out; K offers to remove a clean linked worktree, short prompts; paste = text for the selected session, never commands: bracketed paste + 10 ms burst fallback; K/O/Q/A single press only; wheel_select={cfg('wheel_select')}; cwd poll every {cfg('cwd_refresh_s')}s + attach-verified window adoption; rows sorted: sort_sessions={cfg('sort_sessions')}; R: inline rename field, prefill selected; dock: regular frontmost-app windows only, dock.log; focus guard + selection follows session; event-woken loop, select=zoom only, dblclick/N/O/Z focus, overlays on the herd Space only, blocked=orange busy=teal selected=white)")
+        _herd_log(f"manager start pid={os.getpid()} version=0.6.42 (herd manager --window opens on the display under the mouse, exact AX placement via herd-place, H show re-snaps every herd window, display changes re-lay out; K offers to remove a clean linked worktree, short prompts; paste = text for the selected session, never commands: bracketed paste + 10 ms burst fallback; K/O/Q/A single press only; wheel_select={cfg('wheel_select')}; cwd poll every {cfg('cwd_refresh_s')}s + attach-verified window adoption; rows sorted: sort_sessions={cfg('sort_sessions')}; R: inline rename field, prefill selected; dock: regular frontmost-app windows only, dock.log; focus guard + selection follows session; event-woken loop, select=zoom only, dblclick/N/O/Z focus, overlays on the herd Space only, blocked=orange busy=teal selected=white; optional ~/.config/herd/webhook.json agent-status POSTs)")
         _herd_log(f"colours: blocked row={BLOCKED_256} outline={cfg('blocked_outline_rgb')!r}; busy row={WORKING_256} outline={cfg('working_outline_rgb')!r}; selection outline={cfg('outline_rgb')!r}")
         att_on = {}                                                    # session -> latched attention key
         hev = HerdrEvents(); last_rl = [time.time()]; att_seq = [0]
@@ -2282,6 +2456,7 @@ def manager():
         _frames_cache[2] = fw.ok
         _herd_log(f"loop: select on stdin+wake pipe; file watch {'kqueue' if fw.ok else 'unavailable (stat fallback)'}")
         chime_st = {"epoch": -1, "quiet": 0.0, "blk": set(), "t": 0.0}   # blocked-chime state (see attention block)
+        webhook = WebhookNotifier()
         zs = {"name": None, "since": 0.0, "done": True}; lclick = {"idx": None, "t": 0.0}               # auto-zoom-on-select state
         nz = {"name": None, "t": 0.0, "seen": 0.0, "why": "new"}                     # N: select + zoom the new session's window
         hidden = [False]                                               # H: session windows hidden
@@ -2427,7 +2602,9 @@ def manager():
                 try: sz_ = os.get_terminal_size(0); curses.resizeterm(sz_.lines, sz_.columns)
                 except (OSError, curses.error): pass
                 drawn[0] = None
-            if last == 0 or hev.take():                                 # structural herdr change, (re)connect, or local action
+            structural = last == 0 or hev.take()                         # structural herdr change, (re)connect, or local action
+            if structural:
+                mgr_first_snapshot = last == 0
                 hev.take_status()                                       # superseded by this snapshot
                 try:
                     prev_ = rows[sel] if rows and 0 <= sel < len(rows) else None
@@ -2455,6 +2632,7 @@ def manager():
                 last = time.time()
                 if ed["on"] and not any(r.get("wsid") == ed["wsid"] for r in rows):
                     ed["on"] = False; msg = f"! rename: {ed['orig']} is gone"
+                webhook.after_structural(rows, hev.epoch, mgr_first_snapshot)
             for pid_, st_, seq_, t_ in hev.take_status():               # agent status: patch the cached row in place (0.6.21)
                 r_ = next((r for r in rows if r.get("pane") and r.get("pane") == pid_), None)
                 if r_ is None: hev.dirty.set(); _wake(); continue       # unknown pane: one full snapshot instead
@@ -2465,6 +2643,7 @@ def manager():
                     elif old_ != st_ or not r_.get("att"): att_seq[0] += 1; r_["att"] = f"{st_}:L{att_seq[0]}"   # local seq: new done/blocked event
                 else: r_["att"] = None
                 _herd_log(f"status applied {_ms(t_)} {r_['name']} {pid_}: {old_ or '-'} -> {st_} att={r_['att']} (+{(time.time() - t_) * 1000:.0f} ms)")
+                webhook.on_agent_status(r_, old_, st_, seq_, t_)
             sel = max(0, min(sel, len(rows) - 1))
             if scrim and scrim.take_scr(): scr_due[0] = time.time() + 1.0      # 0.6.39: displays changed (lid, plug, arrangement): settle 1 s, then re-lay out
             if scr_due[0] and time.time() >= scr_due[0]:
@@ -2903,8 +3082,9 @@ def main(a):
     elif c == "id" and rest: print(find(rest[0])[1]["pane_id"])
     elif c == "app": app()  # used by Herd Terminal.app
     else: print(__doc__); sys.exit(2)
-try:
-    main(sys.argv[1:])
-except (RuntimeError, subprocess.CalledProcessError) as e:
-    msg_ = getattr(e, "stderr", None) or str(e)
-    sys.exit(f"herd: {msg_.strip() if isinstance(msg_, str) else msg_}")
+if __name__ == "__main__":
+    try:
+        main(sys.argv[1:])
+    except (RuntimeError, subprocess.CalledProcessError) as e:
+        msg_ = getattr(e, "stderr", None) or str(e)
+        sys.exit(f"herd: {msg_.strip() if isinstance(msg_, str) else msg_}")
