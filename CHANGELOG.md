@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.6.40 - 2026-12-08
+
+### Added
+- Optional agent-status webhook: when `~/.config/herd/webhook.json` exists with a `url` (and optional `secret`), the manager POSTs JSON on live transitions into `working`, `done`, or `blocked` on a background thread. Manager start, reload, or herdr resubscribe baselines existing states (no POST), matching the blocked-chime quiet period. Missing or invalid config is a silent no-op. Test hook `HERD_WEBHOOK_CONFIG` for automated tests; `tests/test_webhook.py`.
+
 ## 0.6.39 - 2026-12-06
 
 ### Fixed

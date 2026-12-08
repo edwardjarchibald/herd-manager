@@ -90,6 +90,32 @@ largest font (Monaco, up to 16) that fits all of them plus the divider and broad
 - State is kept in `~/.config/herd/dock.json` and the area in `~/.config/herd/dock-area.json` (written by `herd tile`).
 - Only windows of regular apps (not Terminal) dragged while their app is frontmost count. Every dock/undock attempt is logged to `~/.cache/herd/dock.log`.
 
+### Webhook notifications (optional)
+
+To notify an external service when a herd session's agent status changes (for example Elephant Dev),
+create `~/.config/herd/webhook.json` **outside the repo** (never commit it):
+
+```json
+{
+  "url": "https://example.com/herd-status",
+  "secret": "your-bearer-token"
+}
+```
+
+- `url` is required. `secret` is optional; when set, herd sends `Authorization: Bearer <secret>`.
+- If the file is missing, empty, or unreadable, the notifier does nothing (no error, no log spam).
+- The herd manager posts **only on live transitions** into `working`, `done`, or `blocked`, using the
+  same herdr `state_change_seq` / attention key as the manager UI so repeats of the same status are not
+  sent twice. After manager start, reload, or herdr event resubscribe, states already present are treated
+  as a quiet baseline (like the blocked chime): those rows are not posted until they change again.
+- POSTs run on a background thread with a short timeout; failures are logged to `~/.cache/herd/focus.log`
+  and dropped after one brief retry. They never block drawing or crash the manager.
+- JSON body fields: `host`, `session`, `pane_id`, `workspace_id`, `agent_kind`, `previous_status`,
+  `new_status`, `sequence`, `timestamp`. Only sessions the manager already tracks; plain shells with no
+  agent are skipped.
+
+Tests can point at a file with `HERD_WEBHOOK_CONFIG` (see test hooks in `bin/herd`).
+
 ### Configuration
 
 `~/.config/herd/config.json` is plain JSON. It lists every key. Since JSON has no comments, the `_doc`
@@ -273,7 +299,7 @@ herdr pane send-keys "$P" ctrl+c                  # send keys
 Issues and pull requests are welcome. `bin/herd` is a single stdlib-only Python file. The manager has
 headless test hooks (`HERD_TEST_SANDBOX` and friends, documented at the top of `bin/herd`) so you can
 drive it in a pty without touching real sessions or windows. Please run `shellcheck` on the scripts
-and `python3 -m py_compile bin/herd` before sending changes.
+`python3 -m py_compile bin/herd`, and `python3 -m unittest discover -s tests -v` before sending changes.
 
 ## License
 
