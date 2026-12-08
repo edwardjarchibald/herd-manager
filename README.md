@@ -93,7 +93,9 @@ largest font (Monaco, up to 16) that fits all of them plus the divider and broad
 ### Webhook notifications (optional)
 
 When a session agent enters **working**, **done**, or **blocked**, the manager can POST JSON to a
-webhook URL (for Elephant Dev, scripts, or the bundled receiver below).
+webhook URL (for Elephant Dev, scripts, or the bundled receiver below). A focused session finishes
+as **working → idle** rather than **done**; that transition is posted as a finish too. **done → idle**
+is a finished session being viewed and is not posted.
 
 #### Bundled receiver (`herd-webhook-server`)
 
@@ -114,7 +116,7 @@ herd-webhook-server probe
 - **GET** `/health` — liveness.
 - **GET** `/events/recent.json` — last events (requires the same Bearer token).
 - Event log: `~/.cache/herd/webhook-events.jsonl`.
-- Optional forward: after a local accept, **done** and **blocked** are POSTed again to `forward_url` in `~/.config/herd/webhook-server.json`, with `Authorization: Bearer <forward_secret>`. That secret is separate from the localhost secret the manager uses. **working** is logged and not forwarded. If `forward_url` or `forward_secret` is missing, empty, or the secret is still `REPLACE_WITH_ROUTINE_SECRET`, nothing is forwarded. A failed forward is logged (never the secret or the Authorization header), retried once, then dropped. The manager's POST still succeeds. Restart `herd-webhook-server` after changing these fields; the herd manager does not need a restart for that.
+- Optional forward: after a local accept, **done**, **blocked**, and a **working → idle** finish are POSTed again to `forward_url` in `~/.config/herd/webhook-server.json`, with `Authorization: Bearer <forward_secret>`. The idle finish is forwarded with `previous_status` `working` and `new_status` `idle`. **done → idle** is not forwarded. **working** is logged and not forwarded. If `forward_url` or `forward_secret` is missing, empty, or the secret is still `REPLACE_WITH_ROUTINE_SECRET`, nothing is forwarded. A failed forward is logged (never the secret or the Authorization header), retried once, then dropped. The manager's POST still succeeds. Restart `herd-webhook-server` after changing these fields; the herd manager does not need a restart for that.
 
 Server config: `~/.config/herd/webhook-server.json` (example in `config/webhook-server.example.json`).
 Manager client config: `~/.config/herd/webhook.json` (written by `install` if missing).
@@ -137,9 +139,9 @@ To use your own endpoint instead, create `~/.config/herd/webhook.json` **outside
 
 - `url` is required. `secret` is optional; when set, herd sends `Authorization: Bearer <secret>`.
 - If the file is missing, empty, or unreadable, the notifier does nothing (no error, no log spam).
-- The herd manager posts **only on live transitions** into `working`, `done`, or `blocked`, using the
-  same herdr `state_change_seq` / attention key as the manager UI so repeats of the same status are not
-  sent twice. Only the **first snapshot after manager start** is a quiet baseline. Later structural
+- The herd manager posts **only on live transitions** into `working`, `done`, or `blocked`, and on
+  `working` → `idle` (a focused finish). `done` → `idle` is not posted. Repeats of the same status are not
+  sent twice, using the same herdr `state_change_seq` / attention key as the manager UI. Only the **first snapshot after manager start** is a quiet baseline. Later structural
   snapshots (pane changes, cwd refresh, and the like) compare against the last observed status so a
   change is still posted even if a status event was discarded; herdr reconnect uses the same diff.
   Local `done:L*` / `blocked:L*` keys refining to a real `state_change_seq` do not double-post.

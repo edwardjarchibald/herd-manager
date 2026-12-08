@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.6.43 - 2026-12-08
+
+### Fixed
+- A focused herd session finishes as Herdr `idle`, not `done`, so Elephant Dev was not told. A transition from `working` to `idle` is now posted and forwarded like a finish. The JSON keeps the real statuses: `previous_status` `working`, `new_status` `idle`. `done` to `idle` (a finished session being viewed) and any other arrival at `idle` are not finishes. A missing webhook config stays a quiet no-op.
+
 ## 0.6.42 - 2026-12-08
 
 ### Added

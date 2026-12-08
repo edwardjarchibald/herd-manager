@@ -205,6 +205,24 @@ class ForwardTests(unittest.TestCase):
         self.assertTrue(self._wait(1))
         self.assertEqual(self.received[0][1]["new_status"], "blocked")
 
+    def test_working_to_idle_is_forwarded(self):
+        self._serve({"forward_url": self._forward_url(), "forward_secret": "forward-secret"})
+        payload = {"session": "ee-1349", "previous_status": "working", "new_status": "idle", "host": "frog"}
+        status, body = self._post(payload)
+        self.assertEqual(status, 200)
+        self.assertTrue(body["ok"])
+        self.assertTrue(self._wait(1))
+        self.assertEqual(len(self.received), 1)
+        self.assertEqual(self.received[0][1]["previous_status"], "working")
+        self.assertEqual(self.received[0][1]["new_status"], "idle")
+
+    def test_done_to_idle_is_not_forwarded(self):
+        self._serve({"forward_url": self._forward_url(), "forward_secret": "forward-secret"})
+        status, _body = self._post({"session": "ee-1349", "previous_status": "done", "new_status": "idle"})
+        self.assertEqual(status, 200)
+        time.sleep(0.4)
+        self.assertEqual(self.received, [])
+
     def test_working_logged_not_forwarded(self):
         self._serve({"forward_url": self._forward_url(), "forward_secret": "forward-secret"})
         status, _body = self._post({"session": "ee-3", "new_status": "working"})
