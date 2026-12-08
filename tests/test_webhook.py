@@ -3,9 +3,12 @@
 import importlib.util
 import json
 import os
+import socket
 import tempfile
 import threading
+import time
 import unittest
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
@@ -36,8 +39,19 @@ class WebhookTests(unittest.TestCase):
 
     def setUp(self):
         self.herd._WEBHOOK_POST = None
-        os.environ.pop("HERD_WEBHOOK_CONFIG", None)
+        self._outbox = tempfile.NamedTemporaryFile(suffix=".json", delete=False)
+        self._outbox.close()
+        os.unlink(self._outbox.name)
+        os.environ["HERD_WEBHOOK_OUTBOX"] = self._outbox.name
+        os.environ["HERD_WEBHOOK_RETRY_S"] = "0.05"
+        os.environ["HERD_WEBHOOK_CONFIG"] = os.path.join(tempfile.gettempdir(), "herd-webhook-missing-unittest.json")
         open(self._log_path, "w").close()
+
+    def tearDown(self):
+        try:
+            os.unlink(self._outbox.name)
+        except OSError:
+            pass
 
     def _cfg(self):
         f = tempfile.NamedTemporaryFile("w", suffix=".json", delete=False)
@@ -239,6 +253,106 @@ class WebhookTests(unittest.TestCase):
         wh.on_agent_status(dict(row, agent="idle"), "", "idle", None, None)
         self.assertEqual(posts, [])
         os.unlink(cfg)
+
+    def _catcher(self):
+        got = []
+
+        class Catch(BaseHTTPRequestHandler):
+            def do_POST(self):
+                n = int(self.headers.get("Content-Length") or 0)
+                got.append(json.loads(self.rfile.read(n).decode()))
+                self.send_response(200)
+                self.end_headers()
+
+            def log_message(self, *_args):
+                return
+
+        sock = socket.socket()
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+        sock.close()
+        httpd = ThreadingHTTPServer(("127.0.0.1", port), Catch)
+        threading.Thread(target=httpd.serve_forever, daemon=True).start()
+        return httpd, got, f"http://127.0.0.1:{port}/hook"
+
+    def _point(self, url):
+        f = tempfile.NamedTemporaryFile("w", suffix=".json", delete=False)
+        json.dump({"url": url, "secret": "local-secret"}, f)
+        f.close()
+        os.environ["HERD_WEBHOOK_CONFIG"] = f.name
+        return f.name
+
+    def _wait_until(self, pred, timeout=3.0):
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            if pred():
+                return True
+            time.sleep(0.05)
+        return False
+
+    def test_receiver_down_then_back(self):
+        sock = socket.socket()
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+        sock.close()
+        url = f"http://127.0.0.1:{port}/hook"
+        cfg = self._point(url)
+        wh = self.herd.WebhookNotifier()
+        row = {"name": "ee-1", "is_agent": True, "agent_kind": "c", "pane": "p", "wsid": "w", "agent": "working"}
+        wh.after_structural([row], 1, True)
+        wh.on_agent_status(dict(row, agent="done", att="done:3"), "working", "done", 3, None)
+        self.assertTrue(self._wait_until(lambda: bool(self.herd._webhook_outbox_read())))
+        got = []
+
+        class Catch(BaseHTTPRequestHandler):
+            def do_POST(self):
+                n = int(self.headers.get("Content-Length") or 0)
+                got.append(json.loads(self.rfile.read(n).decode()))
+                self.send_response(200)
+                self.end_headers()
+
+            def log_message(self, *_args):
+                return
+
+        httpd = ThreadingHTTPServer(("127.0.0.1", port), Catch)
+        threading.Thread(target=httpd.serve_forever, daemon=True).start()
+        try:
+            self.assertTrue(self._wait_until(lambda: len(got) == 1))
+            time.sleep(0.25)
+            self.assertEqual(len(got), 1)
+            self.assertEqual(got[0]["new_status"], "done")
+            self.assertEqual(self.herd._webhook_outbox_read(), {})
+        finally:
+            httpd.shutdown()
+            os.unlink(cfg)
+
+    def test_restart_delivers_pending_event(self):
+        httpd, got, url = self._catcher()
+        cfg = self._point(url)
+        payload = {
+            "event_id": "pending-restart",
+            "session": "ee-2",
+            "previous_status": "working",
+            "new_status": "blocked",
+        }
+        self.herd._webhook_outbox_write({payload["event_id"]: {"payload": payload}})
+        self.herd._webhook_ensure_drainer()
+        try:
+            self.assertTrue(self._wait_until(lambda: len(got) == 1))
+            time.sleep(0.25)
+            self.assertEqual(len(got), 1)
+            self.assertEqual(got[0]["event_id"], "pending-restart")
+            self.assertEqual(self.herd._webhook_outbox_read(), {})
+        finally:
+            httpd.shutdown()
+            os.unlink(cfg)
+
+    def test_missing_config_does_not_queue(self):
+        wh = self.herd.WebhookNotifier()
+        row = {"name": "s", "is_agent": True, "agent_kind": "c", "pane": "p", "wsid": "w", "agent": "working"}
+        wh.after_structural([row], 1, True)
+        wh.on_agent_status(dict(row, agent="done", att="done:1"), "working", "done", 1, None)
+        self.assertFalse(os.path.exists(self._outbox.name))
 
     def test_working_to_idle_without_config_is_quiet(self):
         wh = self.herd.WebhookNotifier()
