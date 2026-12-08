@@ -106,8 +106,10 @@ create `~/.config/herd/webhook.json` **outside the repo** (never commit it):
 - If the file is missing, empty, or unreadable, the notifier does nothing (no error, no log spam).
 - The herd manager posts **only on live transitions** into `working`, `done`, or `blocked`, using the
   same herdr `state_change_seq` / attention key as the manager UI so repeats of the same status are not
-  sent twice. After manager start, reload, or herdr event resubscribe, states already present are treated
-  as a quiet baseline (like the blocked chime): those rows are not posted until they change again.
+  sent twice. Only the **first snapshot after manager start** is a quiet baseline. Later structural
+  snapshots (pane changes, cwd refresh, and the like) compare against the last observed status so a
+  change is still posted even if a status event was discarded; herdr reconnect uses the same diff.
+  Local `done:L*` / `blocked:L*` keys refining to a real `state_change_seq` do not double-post.
 - POSTs run on a background thread with a short timeout; failures are logged to `~/.cache/herd/focus.log`
   and dropped after one brief retry. They never block drawing or crash the manager.
 - JSON body fields: `host`, `session`, `pane_id`, `workspace_id`, `agent_kind`, `previous_status`,

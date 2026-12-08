@@ -33,6 +33,7 @@ Test hooks (environment variables, for headless testing of `herd manager`; unset
   HERD_TEST_FRONT=0|1       sandbox: whether the manager counts as the key window (wheel_select)
   HERD_TEST_KILL_CWD=<dir>  sandbox: K treats <dir> as the killed fake session's live cwd (worktree-removal offer)
   HERD_WEBHOOK_CONFIG=<file>  webhook notifier reads this instead of ~/.config/herd/webhook.json (tests)
+  HERD_TEST_LOG=<file>        manager/herd log path (tests: keep ~/.cache/herd/focus.log untouched)
 """
 import json, os, re, shlex, subprocess, sys, time, fcntl
 
@@ -1509,42 +1510,109 @@ def _webhook_deliver(url, secret, payload):
     _herd_log(f"webhook: dropped {payload.get('session')} {payload.get('new_status')}")
 
 class WebhookNotifier:
-    """Background POST on live agent-status transitions (done, blocked, working). Baseline on resync matches blocked chime."""
+    """Background POST on agent-status transitions (working, done, blocked).
+
+    Only the first manager snapshot is a quiet baseline. Later structural snapshots and herdr reconnects
+    diff against the last observed status so changes are not lost when pane.agent_status_changed events
+    are discarded ahead of sessions()."""
     NOTIFY = frozenset({"done", "blocked", "working"})
 
     def __init__(self):
         self.epoch = -1
-        self._posted = {}
+        self._bootstrapped = False
+        self._observed = {}       # name -> {status, att}
+        self._posted_turn = {}    # name -> dedup key of the last posted done/blocked turn (att or working)
 
-    def maybe_resync(self, rows, epoch, structural):
-        if not structural and epoch == self.epoch: return
+    def after_structural(self, rows, epoch, initial):
+        if initial or not self._bootstrapped:
+            self._observe_rows(rows)
+            self._bootstrapped = True
+            self.epoch = epoch
+            return
+        for r in rows:
+            if r.get("is_agent"): self._diff_row(r)
+        self._observe_rows(rows)
         self.epoch = epoch
-        self._posted = {r["name"]: self._key(r) for r in rows if r.get("is_agent")}
 
-    def _key(self, row, status=None, seq=None, att=None):
-        st = status if status is not None else row.get("agent", "")
-        if st in ("done", "blocked"):
-            if seq is not None: return f"{st}:{seq}"
-            a = att if att is not None else row.get("att")
-            if a: return a
-            return f"{st}:"
-        return st or ""
+    def _observe_rows(self, rows):
+        for r in rows:
+            if r.get("is_agent"): self._observe(r)
+
+    def _observe(self, row):
+        self._observed[row["name"]] = {"status": row.get("agent", ""), "att": row.get("att")}
+
+    def _att_key(self, status, seq, att):
+        if status in ("done", "blocked"):
+            if seq is not None: return f"{status}:{seq}"
+            if att: return att
+            return f"{status}:"
+        return status or ""
+
+    def _seq_refines(self, old_att, new_att):
+        """Local L-sequence replaced by herdr state_change_seq for the same done/blocked turn."""
+        if not old_att or not new_att or old_att == new_att: return bool(old_att == new_att)
+        try:
+            o_st, o_seq = old_att.split(":", 1)
+            n_st, n_seq = new_att.split(":", 1)
+        except ValueError:
+            return False
+        return o_st == n_st and o_seq.startswith("L") and not n_seq.startswith("L")
+
+    def _already_posted_turn(self, name, new_att, new_st, old_st):
+        if new_st == "working":
+            return old_st == "working" and self._posted_turn.get(name) == "working"
+        if new_st not in ("done", "blocked"):
+            return True
+        prev = self._posted_turn.get(name)
+        if prev is None:
+            return False
+        if new_att == prev:
+            return True
+        return self._seq_refines(prev, new_att)
+
+    def _diff_row(self, row):
+        prev = self._observed.get(row["name"], {"status": "", "att": None})
+        old_st, old_att = prev["status"], prev.get("att")
+        new_st, new_att = row.get("agent", ""), row.get("att")
+        if new_st not in self.NOTIFY:
+            return
+        if old_st != new_st:
+            self._emit(row, old_st, new_st, None, time.time())
+            return
+        if new_st == "working":
+            return
+        if self._seq_refines(old_att, new_att) or old_att == new_att:
+            return
+        if not self._already_posted_turn(row["name"], new_att, new_st, old_st):
+            self._emit(row, old_st, new_st, None, time.time())
 
     def on_agent_status(self, row, old, new, seq, event_t):
         if not row.get("is_agent"): return
         if new not in self.NOTIFY: return
+        new_att = row.get("att")
+        key = self._att_key(new, seq, new_att)
+        if self._already_posted_turn(row["name"], key, new, old):
+            self._observe(row)
+            return
+        if old == new and new in ("done", "blocked"):
+            prev = self._observed.get(row["name"], {})
+            if self._seq_refines(prev.get("att"), new_att): self._observe(row); return
+        self._emit(row, old, new, seq, event_t)
+        self._observe(row)
+
+    def _emit(self, row, old, new, seq, event_t):
         name = row["name"]
-        key = self._key(row, new, seq, row.get("att"))
-        if self._posted.get(name) == key: return
-        if old == new:
-            if new not in ("done", "blocked"): return
-        self._posted[name] = key
+        new_att = row.get("att")
+        key = self._att_key(new, seq, new_att)
         cfg_ = _webhook_config()
-        if not cfg_: return
+        if not cfg_:
+            if new in ("done", "blocked"): self._posted_turn[name] = key
+            elif new == "working": self._posted_turn[name] = "working"
+            return
         seq_s = ""
         if new in ("done", "blocked"):
             if seq is not None: seq_s = str(seq)
-            elif row.get("att") and ":" in row["att"]: seq_s = row["att"].split(":", 1)[1]
+            elif new_att and ":" in new_att: seq_s = new_att.split(":", 1)[1]
         elif new == "working":
             seq_s = "working"
         ts = time.time() if event_t is None else event_t
@@ -1560,8 +1628,13 @@ class WebhookNotifier:
             "timestamp": time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime(ts)) + time.strftime("%z", time.localtime(ts)),
         }
         url, secret = cfg_["url"], cfg_["secret"]
+        if new in ("done", "blocked"): self._posted_turn[name] = key
+        elif new == "working": self._posted_turn[name] = "working"
         import threading
-        threading.Thread(target=_webhook_deliver, args=(url, secret, payload), daemon=True).start()
+        if _WEBHOOK_POST:
+            _webhook_deliver(url, secret, payload)
+        else:
+            threading.Thread(target=_webhook_deliver, args=(url, secret, payload), daemon=True).start()
 
 class Wake:
     """Self-pipe (0.6.21): background threads (herdr events, kqueue file watch, scrim app activation) write one
@@ -2139,11 +2212,10 @@ def _activate_pid(pid, bid=""):
     return False
 
 def _herd_log(line):
-    lp = os.path.expanduser("~/.cache/herd/focus.log")
+    lp = os.environ.get("HERD_TEST_LOG") or os.path.expanduser("~/.cache/herd/focus.log")
     os.makedirs(os.path.dirname(lp), exist_ok=True)
     if os.path.exists(lp) and os.path.getsize(lp) > 200_000: os.replace(lp, lp + ".1")
-    if True:
-        with open(os.path.expanduser("~/.cache/herd/focus.log"), "a") as f: f.write(time.strftime("%H:%M:%S ") + line + "\n")
+    with open(lp, "a") as f: f.write(time.strftime("%H:%M:%S ") + line + "\n")
 
 JXA_REFRONT_ALL = """ObjC.import('AppKit');
 function run(argv){ var a = $.NSRunningApplication.runningApplicationWithProcessIdentifier(parseInt(argv[0]));
@@ -2532,6 +2604,7 @@ def manager():
                 drawn[0] = None
             structural = last == 0 or hev.take()                         # structural herdr change, (re)connect, or local action
             if structural:
+                mgr_first_snapshot = last == 0
                 hev.take_status()                                       # superseded by this snapshot
                 try:
                     prev_ = rows[sel] if rows and 0 <= sel < len(rows) else None
@@ -2559,9 +2632,7 @@ def manager():
                 last = time.time()
                 if ed["on"] and not any(r.get("wsid") == ed["wsid"] for r in rows):
                     ed["on"] = False; msg = f"! rename: {ed['orig']} is gone"
-                webhook.maybe_resync(rows, hev.epoch, True)             # baseline: no POST for states already present
-            else:
-                webhook.maybe_resync(rows, hev.epoch, False)            # herdr (re)subscribe epoch without a full snapshot
+                webhook.after_structural(rows, hev.epoch, mgr_first_snapshot)
             for pid_, st_, seq_, t_ in hev.take_status():               # agent status: patch the cached row in place (0.6.21)
                 r_ = next((r for r in rows if r.get("pane") and r.get("pane") == pid_), None)
                 if r_ is None: hev.dirty.set(); _wake(); continue       # unknown pane: one full snapshot instead
