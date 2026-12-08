@@ -33,7 +33,11 @@ DEFAULTS = {
     "notify_on": ["done", "blocked"],
     "log_file": os.path.join(LOG_DIR, "webhook-events.jsonl"),
     "max_recent": 500,
+    "forward_url": "",
+    "forward_secret": "",
 }
+FORWARD_STATUSES = frozenset({"done", "blocked"})
+FORWARD_PLACEHOLDER_SECRET = "REPLACE_WITH_ROUTINE_SECRET"
 
 class _State:
     recent = collections.deque(maxlen=DEFAULTS["max_recent"])
@@ -47,7 +51,8 @@ def _load_cfg():
     cfg = dict(DEFAULTS)
     try:
         file_cfg = json.load(open(SERVER_CFG))
-        cfg.update({k: file_cfg[k] for k in file_cfg if k in cfg or k in ("secret", "listen", "path")})
+        keep = set(DEFAULTS) | {"forward_url", "forward_secret", "secret", "listen", "path"}
+        cfg.update({k: file_cfg[k] for k in file_cfg if k in keep})
     except OSError:
         pass
     except (json.JSONDecodeError, TypeError) as e:
@@ -120,7 +125,66 @@ def _ingest(body, cfg):
     except OSError:
         pass
     _notify_mac(payload, cfg)
+    _maybe_forward(payload, cfg)
     return payload, None
+
+
+def _server_log(line):
+    path = os.environ.get("HERD_WEBHOOK_SERVER_LOG") or os.path.join(LOG_DIR, "webhook-server.log")
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "a", encoding="utf-8") as f:
+            f.write(time.strftime("%H:%M:%S ") + line + "\n")
+    except OSError:
+        pass
+
+
+def _forward_target(cfg):
+    url = (cfg.get("forward_url") or "").strip()
+    secret = (cfg.get("forward_secret") or "").strip()
+    if not url or not secret or secret == FORWARD_PLACEHOLDER_SECRET:
+        return None
+    return url, secret
+
+
+def _forward_once(url, secret, payload, timeout=4.0):
+    import urllib.request
+    body = json.dumps(payload).encode("utf-8")
+    req = urllib.request.Request(
+        url, data=body, method="POST",
+        headers={"Content-Type": "application/json", "Authorization": "Bearer " + secret},
+    )
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        resp.read()
+
+
+def _forward_deliver(url, secret, payload):
+    session = payload.get("session") or "?"
+    status = payload.get("new_status") or "?"
+    for attempt, wait in enumerate((0.0, 0.4)):
+        if wait:
+            time.sleep(wait)
+        try:
+            _forward_once(url, secret, payload)
+            _server_log(f"forward: posted {session} {status}")
+            return
+        except Exception as e:
+            _server_log(f"forward: failed ({type(e).__name__}) attempt {attempt + 1} {session} {status}")
+    _server_log(f"forward: dropped {session} {status}")
+
+
+def _maybe_forward(payload, cfg):
+    try:
+        if (payload.get("new_status") or "") not in FORWARD_STATUSES:
+            return
+        target = _forward_target(cfg)
+        if not target:
+            return
+        url, secret = target
+        import threading
+        threading.Thread(target=_forward_deliver, args=(url, secret, dict(payload)), daemon=True).start()
+    except Exception as e:
+        _server_log(f"forward: skipped ({type(e).__name__})")
 
 
 class Handler(BaseHTTPRequestHandler):

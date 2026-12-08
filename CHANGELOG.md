@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.6.42 - 2026-12-08
+
+### Added
+- `herd-webhook-server` forwards `done` and `blocked` events to an optional `forward_url` with `Authorization: Bearer <forward_secret>` from `~/.config/herd/webhook-server.json`. `working` stays local. A missing URL, an empty secret, or the placeholder `REPLACE_WITH_ROUTINE_SECRET` is a quiet no-op. A failed forward is logged without the secret, retried once, then dropped. The manager still gets success if the local ingest succeeded. The server reads forward settings at start, so a change needs a restart of the webhook server only.
+
 ## 0.6.41 - 2026-12-08
 
 ### Added

@@ -114,6 +114,7 @@ herd-webhook-server probe
 - **GET** `/health` — liveness.
 - **GET** `/events/recent.json` — last events (requires the same Bearer token).
 - Event log: `~/.cache/herd/webhook-events.jsonl`.
+- Optional forward: after a local accept, **done** and **blocked** are POSTed again to `forward_url` in `~/.config/herd/webhook-server.json`, with `Authorization: Bearer <forward_secret>`. That secret is separate from the localhost secret the manager uses. **working** is logged and not forwarded. If `forward_url` or `forward_secret` is missing, empty, or the secret is still `REPLACE_WITH_ROUTINE_SECRET`, nothing is forwarded. A failed forward is logged (never the secret or the Authorization header), retried once, then dropped. The manager's POST still succeeds. Restart `herd-webhook-server` after changing these fields; the herd manager does not need a restart for that.
 
 Server config: `~/.config/herd/webhook-server.json` (example in `config/webhook-server.example.json`).
 Manager client config: `~/.config/herd/webhook.json` (written by `install` if missing).
