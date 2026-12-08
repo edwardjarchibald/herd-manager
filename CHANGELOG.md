@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.6.41 - 2026-12-08
+
+### Added
+- `bin/herd-webhook-server`: stdlib HTTP receiver for manager agent-status POSTs (`/hooks/herd`, `/health`, `/events/recent.json`), JSONL log, optional macOS notifications, LaunchAgent via `herd-webhook-server install`. Example config `config/webhook-server.example.json`; `install.sh` symlinks the server binary. Tests in `tests/test_webhook_server.py`.
+
 ## 0.6.40 - 2026-12-08
 
 ### Added

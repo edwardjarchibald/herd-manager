@@ -92,8 +92,40 @@ largest font (Monaco, up to 16) that fits all of them plus the divider and broad
 
 ### Webhook notifications (optional)
 
-To notify an external service when a herd session's agent status changes (for example Elephant Dev),
-create `~/.config/herd/webhook.json` **outside the repo** (never commit it):
+When a session agent enters **working**, **done**, or **blocked**, the manager can POST JSON to a
+webhook URL (for Elephant Dev, scripts, or the bundled receiver below).
+
+#### Bundled receiver (`herd-webhook-server`)
+
+This repo includes a small stdlib HTTP server that stores events, logs JSONL, and (on macOS) shows a
+notification for **done** / **blocked**.
+
+One-time setup on a Mac:
+
+```sh
+cd /path/to/herd-manager
+./install.sh                    # symlinks herd + herd-webhook-server into ~/.local/bin
+herd-webhook-server install     # secret, ~/.config/herd/webhook.json + webhook-server.json, LaunchAgent
+herd-webhook-server status
+herd-webhook-server probe
+```
+
+- **POST** `http://127.0.0.1:18765/hooks/herd` with the manager JSON body; `Authorization: Bearer <secret>`.
+- **GET** `/health` — liveness.
+- **GET** `/events/recent.json` — last events (requires the same Bearer token).
+- Event log: `~/.cache/herd/webhook-events.jsonl`.
+
+Server config: `~/.config/herd/webhook-server.json` (example in `config/webhook-server.example.json`).
+Manager client config: `~/.config/herd/webhook.json` (written by `install` if missing).
+
+On **pachyderm** (or another host): copy the repo, run `herd-webhook-server install`, set
+`listen` to `0.0.0.0:18765` (or a Tailscale IP) in `webhook-server.json`, open the port if needed, and
+point **frog**'s `webhook.json` at `http://pachyderm.local:18765/hooks/herd` with the same secret. Keep
+secrets only under `~/.config/herd/`, never in git.
+
+#### Manager client only
+
+To use your own endpoint instead, create `~/.config/herd/webhook.json` **outside the repo**:
 
 ```json
 {
