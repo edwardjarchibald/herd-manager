@@ -3,7 +3,7 @@
 ## 0.6.40 - 2026-12-08
 
 ### Added
-- Optional agent-status webhook: when `~/.config/herd/webhook.json` exists with a `url` (and optional `secret`), the manager POSTs JSON on live transitions into `working`, `done`, or `blocked` on a background thread. The first snapshot after manager start is a quiet baseline only; later structural snapshots and herdr reconnect diff against the last observed status so changes are not lost when `pane.agent_status_changed` events are discarded ahead of `sessions()`. Local done/blocked keys (`done:L*`) refining to herdr `state_change_seq` do not double-post; a new numeric sequence on the same status is a new event. Missing or invalid config is a silent no-op. Test hooks `HERD_WEBHOOK_CONFIG`, `HERD_TEST_LOG`; `tests/test_webhook.py`.
+- Optional agent-status webhook: when `~/.config/herd/webhook.json` exists with a `url` (and optional `secret`), the manager POSTs JSON on live transitions into `working`, `done`, or `blocked` on a background thread. The first snapshot after manager start is a quiet baseline only (`_bootstrapped` per process, not every `last==0` refresh); later structural snapshots diff against the last observed status so changes are not lost when `pane.agent_status_changed` events are discarded ahead of `sessions()`. Local done/blocked keys (`done:L*`) refining to herdr `state_change_seq` do not double-post; a new numeric sequence on the same status is a new event. Missing or invalid config is a silent no-op. Test hooks `HERD_WEBHOOK_CONFIG`, `HERD_TEST_LOG`; `tests/test_webhook.py`.
 
 ## 0.6.39 - 2026-12-06
 

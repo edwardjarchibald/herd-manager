@@ -1524,7 +1524,7 @@ class WebhookNotifier:
         self._posted_turn = {}    # name -> dedup key of the last posted done/blocked turn (att or working)
 
     def after_structural(self, rows, epoch, initial):
-        if initial or not self._bootstrapped:
+        if not self._bootstrapped:                                        # first snapshot of this process only (initial may repeat when last==0)
             self._observe_rows(rows)
             self._bootstrapped = True
             self.epoch = epoch

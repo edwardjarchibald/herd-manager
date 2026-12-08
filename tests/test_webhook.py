@@ -87,6 +87,19 @@ class WebhookTests(unittest.TestCase):
         self.assertIn("webhook: posted s1", open(self._log_path).read())
         os.unlink(cfg)
 
+    def test_later_structural_with_initial_true_still_posts(self):
+        wh = self.herd.WebhookNotifier()
+        posts = []
+        self.herd._WEBHOOK_POST = lambda _u, _s, p: posts.append(p)
+        cfg = self._cfg()
+        row = {"name": "s1", "is_agent": True, "agent_kind": "c", "pane": "p", "wsid": "w", "agent": "working"}
+        wh.after_structural([row], 1, True)
+        done_row = dict(row, agent="done", att="done:50")
+        wh.after_structural([done_row], 1, True)
+        self.assertEqual(len(posts), 1)
+        self.assertEqual(posts[0]["new_status"], "done")
+        os.unlink(cfg)
+
     def test_pane_resync_does_not_swallow_other_session_change(self):
         wh = self.herd.WebhookNotifier()
         posts = []
